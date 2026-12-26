@@ -6,7 +6,9 @@
 
 DuplexRUA is a **Skydive-inspired** Python framework for changing a robot's goal while it is moving. The agent can start a motion as soon as a command arrives, observe the result, and accept another instruction while inference and execution are in progress.
 
-![The UR5 approaches red, switches to blue and stacks blue on green. Front and wrist views.](previews/switch.webp)
+[Explore the interactive guide in Chinese](https://zk-yue.github.io/DuplexRUA/) to scrub the timeline and redirect the arm mid-motion. For offline use, open [docs/index.html](docs/index.html) in a browser after cloning. No simulator is required.
+
+![The UR5 approaches red, switches to blue and stacks blue on green. Front and wrist views.](docs/previews/switch.webp)
 
 **“Stack red on green.” → “Actually, stack blue on green.”** The goal changes at 1.17 seconds of simulation time. The arm redirects before closing the gripper. The front view shows the change in trajectory and the wrist view shows the grasp.
 
@@ -77,7 +79,7 @@ The reference implementation uses Isaac Lab, PhysX, a UR5 and a Robotiq 2F-85. I
 | Cube stacking | `primitive` | Switch tasks on approach, after grasp or after a configured delay. |
 | Conveyor picking | `delta` | Use six-axis corrections to intercept a moving cube and release it in the drop zone. |
 
-![The UR5 tracks a moving green cube, picks it from the belt and releases it in the marked zone.](previews/conveyor.webp)
+![The UR5 tracks a moving green cube, picks it from the belt and releases it in the marked zone.](docs/previews/conveyor.webp)
 
 After [setting up Isaac Lab and a vision-capable model](docs/isaac.md), run one scene at a time.
 
