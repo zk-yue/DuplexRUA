@@ -1,0 +1,41 @@
+# Python and developer tools
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+.coverage
+*.egg-info/
+.vscode/
+.idea/
+.DS_Store
+
+# Machine-local settings and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Generated runs, observations, packages and editor backups
+/outputs/
+/dist/
+/build/
+/blender/renders/
+/previews/check.json
+/previews/D435.png
+*.blend[0-9]*
+*.blend@
+*.log
+*.npz
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+
+# Downloaded simulation models and locally built scenes
+/assets/vendor/ur5/
+/assets/vendor/robotiq/
+/blender/UR5-Empty.blend
+/isaac/UR5-Empty.usdc
+*.usdz

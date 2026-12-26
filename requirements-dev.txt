@@ -1,0 +1,9 @@
+# Offline tests and code style only. Use a separate Python 3.10 environment.
+numpy==1.26.4
+scipy==1.15.3
+opencv-python-headless==4.11.0.86
+Pillow==12.3.0
+requests==2.34.2
+httpx==0.28.1
+pytest==9.1.1
+ruff==0.14.10

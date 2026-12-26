@@ -1,0 +1,193 @@
+#usda 1.0
+(
+    defaultPrim = "Robot"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "Robot"
+{
+    def Xform "UR5" (
+        prepend references = @vendor/ur5/ur5.usd@
+    )
+    {
+        # The UR5 URDF rotates both inertial frames by +pi/2 about Y.
+        # The vendor USD retained the principal moments but lost that rotation.
+        over "upper_arm_link"
+        {
+            quatf physics:principalAxes = (0.70710678, 0, 0.70710678, 0)
+        }
+
+        over "forearm_link"
+        {
+            quatf physics:principalAxes = (0.70710678, 0, 0.70710678, 0)
+        }
+
+        # Clock only the fixed base cover so its lead exits towards the post.
+        # The base rigid body, collision shape and all joint frames stay put.
+        over "base_link"
+        {
+            over "visuals"
+            {
+                float xformOp:rotateZ = 180
+                uniform token[] xformOpOrder = ["xformOp:rotateZ"]
+            }
+        }
+
+        over "root_joint" (
+            prepend apiSchemas = ["PhysicsFilteredPairsAPI"]
+        )
+        {
+            prepend rel physics:filteredPairs = </Robot/RobotiqSource/Robotiq_2F_85>
+        }
+    }
+
+    def Xform "RobotiqSource" (
+        prepend references = @vendor/robotiq/Robotiq_2F_85_flattened.usd@
+    )
+    {
+        over "Robotiq_2F_85" (
+            delete apiSchemas = ["PhysicsArticulationRootAPI", "PhysxArticulationAPI"]
+        )
+        {
+            quatd xformOp:orient = (3.090861255827804e-8, -3.090862321641907e-8, 0.7071067690849304, 0.7071067690849304)
+            double3 xformOp:scale = (1, 1, 1)
+            double3 xformOp:translate = (0.8172500133514404, 0.19145004451274872, -0.005490995943546295)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
+
+            over "base_link" (
+                active = false
+            )
+            {
+            }
+
+            over "finger_joint"
+            {
+                rel physics:body0 = </Robot/RobotiqSource/Robotiq_2F_85/robotiq_base_link>
+            }
+
+            over "right_outer_knuckle_joint"
+            {
+                rel physics:body0 = </Robot/RobotiqSource/Robotiq_2F_85/robotiq_base_link>
+            }
+
+            over "right_inner_knuckle_joint"
+            {
+                rel physics:body0 = </Robot/RobotiqSource/Robotiq_2F_85/robotiq_base_link>
+            }
+
+            over "left_inner_knuckle_joint"
+            {
+                rel physics:body0 = </Robot/RobotiqSource/Robotiq_2F_85/robotiq_base_link>
+            }
+
+            # The vendor CAD meshes carry physics:mass, physics:centerOfMass
+            # and inertiaMatrix below the instanced collider Xforms. PhysX
+            # otherwise estimates mass from their convex hulls at default density.
+            # Express each mesh COM and tensor in its rigid link frame (kg, m,
+            # kg m^2), combine by the parallel-axis theorem, then diagonalize.
+            # Each inner finger includes its factory pad.
+            over "left_outer_knuckle" (
+                prepend apiSchemas = ["PhysicsMassAPI"]
+            )
+            {
+                float physics:mass = 0.01273464039
+                point3f physics:centerOfMass = (0.0540764847, 0.0427331307, 0)
+                float3 physics:diagonalInertia = (3.19493283e-07, 2.05765661e-06, 2.13492424e-06)
+                quatf physics:principalAxes = (0.727837734, 0, 0, -0.685749395)
+            }
+
+            over "left_outer_finger" (
+                prepend apiSchemas = ["PhysicsMassAPI"]
+            )
+            {
+                float physics:mass = 0.03917920217
+                point3f physics:centerOfMass = (0.0695714068, 0.0655963168, 5.53138176e-06)
+                float3 physics:diagonalInertia = (4.29310189e-06, 1.08809068e-05, 1.32201982e-05)
+                quatf physics:principalAxes = (0.702341341, 0.702228144, 0.0826538684, 0.0822229428)
+            }
+
+            over "left_inner_finger" (
+                prepend apiSchemas = ["PhysicsMassAPI"]
+            )
+            {
+                float physics:mass = 0.03925471939
+                point3f physics:centerOfMass = (0.114581702, 0.0531907124, 1.26535917e-08)
+                float3 physics:diagonalInertia = (2.4202353e-06, 1.10141506e-05, 1.10836078e-05)
+                quatf physics:principalAxes = (0.691382394, -0.69136347, 0.14833364, -0.148337686)
+            }
+
+            over "left_inner_knuckle" (
+                prepend apiSchemas = ["PhysicsMassAPI"]
+            )
+            {
+                float physics:mass = 0.02730694227
+                point3f physics:centerOfMass = (0.0836491993, 0.0316767631, -2.00522331e-10)
+                float3 physics:diagonalInertia = (4.4877793e-06, 8.00488003e-06, 1.18387777e-05)
+                quatf physics:principalAxes = (0.664434142, 0.664434141, 0.241924099, 0.241924108)
+            }
+
+            over "right_outer_knuckle" (
+                prepend apiSchemas = ["PhysicsMassAPI"]
+            )
+            {
+                float physics:mass = 0.01273464039
+                point3f physics:centerOfMass = (0.0540764847, -0.0427331307, 0)
+                float3 physics:diagonalInertia = (3.19493283e-07, 2.05765661e-06, 2.13492424e-06)
+                quatf physics:principalAxes = (0.727837734, 0, 0, 0.685749395)
+            }
+
+            over "right_outer_finger" (
+                prepend apiSchemas = ["PhysicsMassAPI"]
+            )
+            {
+                float physics:mass = 0.03917920217
+                point3f physics:centerOfMass = (0.0695714068, -0.0655963168, -5.53125393e-06)
+                float3 physics:diagonalInertia = (4.29310189e-06, 1.08809068e-05, 1.32201982e-05)
+                quatf physics:principalAxes = (0.702341341, 0.702228144, -0.0826538684, -0.0822229428)
+            }
+
+            over "right_inner_finger" (
+                prepend apiSchemas = ["PhysicsMassAPI"]
+            )
+            {
+                float physics:mass = 0.03925471939
+                point3f physics:centerOfMass = (0.114581702, -0.0531907112, -1.25901094e-08)
+                float3 physics:diagonalInertia = (2.42023528e-06, 1.10141511e-05, 1.10836083e-05)
+                quatf physics:principalAxes = (0.691382387, -0.691363467, -0.148333662, 0.148337709)
+            }
+
+            over "right_inner_knuckle" (
+                prepend apiSchemas = ["PhysicsMassAPI"]
+            )
+            {
+                float physics:mass = 0.02730694227
+                point3f physics:centerOfMass = (0.0836491993, -0.0316767631, 2.00522061e-10)
+                float3 physics:diagonalInertia = (4.4877793e-06, 8.00488003e-06, 1.18387777e-05)
+                quatf physics:principalAxes = (0.664434142, 0.664434141, -0.241924099, -0.241924108)
+            }
+
+            def Xform "robotiq_base_link" (
+                prepend apiSchemas = ["PhysicsMassAPI"]
+                prepend references = @vendor/robotiq/Robotiq_2F_85_flattened.usd@</World/Robotiq_2F_85/base_link>
+            )
+            {
+                float physics:mass = 0.6098911166
+                point3f physics:centerOfMass = (0.0320809022, 5.57697212e-07, 2.27840265e-05)
+                float3 physics:diagonalInertia = (0.000362906314, 0.000474684214, 0.000540748727)
+                quatf physics:principalAxes = (0.999999618, -0.000178160478, -0.000855303401, 4.85361659e-06)
+
+                def PhysicsFixedJoint "AssemblerFixedJoint"
+                {
+                    rel physics:body0 = </Robot/UR5/wrist_3_link>
+                    rel physics:body1 = </Robot/RobotiqSource/Robotiq_2F_85/robotiq_base_link>
+                    uniform bool physics:excludeFromArticulation = 0
+                    point3f physics:localPos0 = (0, 0, 0)
+                    point3f physics:localPos1 = (0, 0, 0)
+                    quatf physics:localRot0 = (1, 0, 0, 0)
+                    quatf physics:localRot1 = (0.5, -0.5, 0.5, -0.5)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,27 @@
+#usda 1.0
+(
+    defaultPrim = "RealSenseD435"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "RealSenseD435"
+{
+    # The root is the generic camera's ROS optical frame: +Z points forward.
+    # Intel's official D435 mesh extends from its front face along +Z, so turn
+    # only the appearance around to keep the physical housing behind the sensor.
+    def Xform "OfficialMesh"
+    {
+        double3 xformOp:rotateXYZ = (0, 180, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+
+        # Keep the converter-authored root transform on a separate prim. If the
+        # reference lived on OfficialMesh, the wrapper's xformOpOrder would
+        # replace the source asset's orientation.
+        def Xform "Source" (
+            prepend references = @vendor/realsense/d435_official_mesh.usdc@
+        )
+        {
+        }
+    }
+}
