@@ -6,7 +6,7 @@
 
 DuplexRUA 是一个受 Skydive 启发（**Skydive-inspired**）的 Python 框架。模型还在生成后续指令时，机器人就可以执行第一步。运动过程中，智能体能继续观察环境，用户也可以随时打断并更换目标。
 
-[原语模式演示](https://zk-yue.github.io/DuplexRUA/#demo) · [增量模式演示](https://zk-yue.github.io/DuplexRUA/?mode=delta#demo) · [仿真录像与逐轮指令](https://zk-yue.github.io/DuplexRUA/#experiments) · [离线打开讲解页](docs/index.html)
+[原语模式演示](https://zk-yue.github.io/DuplexRUA/?lang=zh#demo) · [增量模式演示](https://zk-yue.github.io/DuplexRUA/?mode=delta&lang=zh#demo) · [仿真录像与逐轮指令](https://zk-yue.github.io/DuplexRUA/?lang=zh#experiments) · [离线打开双语讲解页](docs/index.html)
 
 ## 同一个任务，两种控制模式
 

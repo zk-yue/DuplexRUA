@@ -6,7 +6,7 @@
 
 DuplexRUA is a **Skydive-inspired** Python framework for changing a robot's goal while it is moving. The arm moves while the model plans the next action. A new observation can change the next motion, and a new instruction can interrupt the current goal.
 
-[Primitive walkthrough](https://zk-yue.github.io/DuplexRUA/#demo) · [Delta walkthrough](https://zk-yue.github.io/DuplexRUA/?mode=delta#demo) · [Simulation replays](https://zk-yue.github.io/DuplexRUA/#experiments) · [Offline guide in Chinese](docs/index.html)
+[Primitive walkthrough](https://zk-yue.github.io/DuplexRUA/#demo) · [Delta walkthrough](https://zk-yue.github.io/DuplexRUA/?mode=delta#demo) · [Simulation replays](https://zk-yue.github.io/DuplexRUA/#experiments) · [Offline guide (English / 中文)](docs/index.html)
 
 ## One task, two control modes
 
