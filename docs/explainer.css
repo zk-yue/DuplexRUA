@@ -90,7 +90,7 @@ em { color: var(--orange); font-style: normal; }
 .primary:hover, .round:hover { color: white; background: #363a43; border-color: #363a43; }
 #switchGoal svg { color: #e75016; }
 .scene { position: relative; width: 108%; margin-left: -5%; aspect-ratio: 3/2; }
-.film, video, .overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+.film, .film video, .overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
 .film {
   mask-image: linear-gradient(to right,transparent,black 17%,black 87%,transparent),linear-gradient(to bottom,black 90%,transparent 100%);
   mask-composite: intersect;
@@ -177,7 +177,12 @@ video { display: block; object-fit: contain; }
 #nextStep svg { transform: rotate(-90deg); }
 .caption strong { color: var(--ink); white-space: nowrap; }
 .caption strong::before { content: ""; background: var(--orange); width: 7px; height: 7px; border-radius: 50%; display: inline-block; margin-right: 10px; vertical-align: .15em; }
-.timeline-note { text-align: right; margin-top: 12px; color: #6d7580; font-size: 13px; }
+.timeline-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 14px; color: #656d78; font-size: 13px; }
+.timeline-note a, .compareLink { display: inline-flex; align-items: center; gap: 5px; color: #b13f0f; font-weight: 600; }
+.compareLink { white-space: nowrap; font-size: 14px; }
+.compareLink svg { width: 16px; transform: rotate(-45deg); }
+.timeline-note a:hover, .compareLink:hover { text-decoration: underline; }
+.timeline-note svg { width: 16px; transform: rotate(45deg); }
 #mediaError { padding: 8px 0 16px; color: #a73307; }
 /* The deeper explanations use the same timeline colors. */
 .chapter { padding-top: 68px; }
@@ -207,9 +212,41 @@ h3 { margin: 0 0 12px; font-size: 25px; line-height: 1.45; letter-spacing: -.025
 .reference button:hover { text-decoration: underline; }
 .reference button svg { width: 17px; }
 #experiments { margin-bottom: 85px; padding-top: 92px; }
-.experiment { grid-template-columns: 56% 1fr; align-items: center; }
-.camera { overflow: hidden; border-radius: 15px; background: #eef1f3; }
-.camera img { width: 100%; height: auto; display: block; }
+.experiment { grid-template-columns: 58% 1fr; align-items: start; margin-top: 0; }
+.experiment figure { min-width: 0; }
+.experiment figcaption, .scene-text small { color: var(--muted); font-size: 13px; line-height: 1.7; display: block; margin-top: 12px; }
+.camera { overflow: hidden; border-radius: 15px; background: #17212d; color: white; }
+.camera video { width: 100%; aspect-ratio: 1280/392; background: #0d1219; }
+.cam-labels, .readout div { display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: #c8d2df; }
+.cam-labels span { width: 50%; padding: 10px 16px; }
+.cam-labels span + span { border-left: 1px solid #435465; }
+.readout { padding: 14px 18px; }
+.readout code { display: block; font: 15px/1.55 var(--mono); min-height: 3.1em; margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; color: #fff; }
+#recordTime, #cueList span { font: 13px var(--mono); }
+#cueList { margin-top: 16px; }
+#cueList button { display: flex; width: 100%; padding: 10px; height: auto; min-height: 42px; white-space: normal; justify-content: start; gap: 14px; border-radius: 0; border: 0; border-top: 1px solid var(--line); text-align: left; font-weight: 500; }
+#cueList span { color: #b63e0e; min-width: 7ch; flex: none; text-align: right; }
+#cueList button[aria-current] { background: #fff1e9; color: #a4320a; }
+#cueList button:hover { background: #fff6ef; }
+#recordingTabs { margin-top: 22px; }
+#controlMode { margin: 0 auto 0 24px; }
+.lesson-head { display: flex; gap: 18px; align-items: center; justify-content: space-between; }
+#lessonMode { flex: none; margin: 0; }
+#playback { display: flex; align-items: center; gap: 12px; padding: 4px 12px; border-bottom: 1px solid #384858; }
+#playback button { flex: none; }
+#playback button:hover { border-color: transparent; background-color: #354354; }
+#clipSeek { flex: 1; min-width: 0; height: 30px; margin: 0; accent-color: #ff773c; cursor: pointer; }
+#clipClock { font: 12px var(--mono); white-space: nowrap; }
+#recording { cursor: pointer; }
+.camera:fullscreen { display: flex; flex-direction: column; justify-content: center; border-radius: 0; }
+.camera:fullscreen video { min-height: 0; flex: 1; }
+@media (max-width: 920px) {
+  #controlMode { margin-left: 10px; }
+  #controlMode button { padding: 0 8px; }
+  .time-tools { gap: 6px; }
+}
+.selector code { font: 13px var(--mono); }
+:is(#controlMode, #lessonMode) button[aria-pressed=true] { color: #b9430f; }
 .selector { gap: 2px; background: #f2f4f6; padding: 4px; border-radius: 10px; margin-bottom: 24px; }
 .selector button { height: 34px; font-size: 14px; border: none; border-radius: 7px; background: transparent; color: #626977; }
 .selector button[aria-pressed=true] { background: white; color: var(--ink); box-shadow: 0 1px 4px #1826411f; }
@@ -261,7 +298,15 @@ footer .logo svg { height: 27px; width: 27px; }
   .modes { display: flex; flex-wrap: wrap; }
   .modes button { height: 44px; font-size: 15px; }
   .modes small, .modes svg { display: none; }
-  .camera { order: 2; }
+  .lesson-head { display: block; }
+  .compareLink { margin-bottom: 12px; }
+  #lessonMode { width: 100%; margin-bottom: 14px; }
+  #lessonMode button { flex: 1; }
+  .timeline-top { flex-wrap: wrap; gap: 12px; }
+  #controlMode { order: 3; width: 100%; margin: 0; }
+  #controlMode button { flex: 1; }
+  .selector button { height: 40px; }
+  .experiment { gap: 24px; }
   .reference { gap: 12px; }
   .selector { margin-bottom: 18px; }
   #experiments { padding-top: 60px; }
@@ -303,11 +348,21 @@ footer .logo svg { height: 27px; width: 27px; }
   .lanes svg { width: 15px; height: 15px; }
   #ruler span { font-size: 11px; }
   #ruler span:nth-child(even) { display: none; }
-  .lane span { font-size: 11px; border-radius: 4px; }
+  .lane span { font-size: 11px; border-radius: 4px; letter-spacing: -.3px; }
   .caption { grid-template-columns: 1fr auto; gap: 6px; padding: 10px 0 14px; font-size: 13px; }
   .stepper { grid-column: 2; }
   #details { grid-column: 1 / -1; }
-  .lane span { font-size: 11px; letter-spacing: -.3px; }
+  :is(#controlMode, #lessonMode) button { font-size: 13px; gap: 5px; padding: 0 5px; }
+  .selector code { font-size: 12px; }
+  #recordingTabs { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); }
+  #recordingTabs button { flex-direction: column; gap: 0; height: 48px; font-size: 13px; padding: 0; }
+  .cam-labels span { padding: 8px 10px; font-size: 12px; }
+  #playback { gap: 5px; padding: 4px 6px; }
+  #playback button { width: 38px; height: 38px; }
+  #clipClock { font-size: 11px; }
+  .readout { padding: 10px; }
+  .readout code { font-size: clamp(11px,3vw,14px); }
+  #cueList button { min-height: 44px; font-size: 13px; gap: 9px; padding-inline: 6px; }
   .timeline-note { font-size: 12px; text-align: left; }
   .chapter { padding-top: 48px; }
   .chapter h2 { font-size: 26px; }
@@ -346,6 +401,8 @@ footer .logo svg { height: 27px; width: 27px; }
   .time-tools { gap: 2px; }
   #time { font-size: 11px; }
   .timeline-top h2 { font-size: 14px; }
+  :is(#controlMode, #lessonMode) button { font-size: 12px; }
+  #controlMode code { font-size: 11px; }
   .buttons button { font-size: 14px; padding: 0 6px; }
 }
 @media (prefers-reduced-motion: reduce) {

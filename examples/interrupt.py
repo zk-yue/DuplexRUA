@@ -1,5 +1,6 @@
 """Run with ./run.sh demo. The model stream and single-axis arm are scripted."""
 
+import argparse
 import asyncio
 from pathlib import Path
 
@@ -107,5 +108,83 @@ async def run_demo(runs_dir=Path("outputs/demo")):
     return history
 
 
+class ComparisonArm(ScriptedArm):
+    """Advance the first motion in two explicit ticks, independent of CPU timing."""
+
+    def submit_move_pose(self, x, y, z, **kwargs):
+        if self.motion is None:
+            self.motion = asyncio.get_running_loop().create_future()
+            self.waypoint = y
+            self.y = y / 2
+            self.halfway.set()
+            print(f"  halfway         y = {self.y:+.3f} m")
+            return self.motion
+
+        if not self.motion.done():
+            print(f"  replace target  {self.waypoint:+.3f} -> {y:+.3f} m at y = {self.y:+.3f} m")
+            self.motion.set_result({"ok": True, "preempted": True})
+        return super().submit_move_pose(x, y, z, **kwargs)
+
+    def finish_waypoint(self):
+        self.y = self.waypoint
+        print(f"  reached         y = {self.y:+.3f} m")
+        self.motion.set_result({"ok": True, "reached": True, "end_y": self.y})
+
+
+class ComparisonModel(ScriptedModel):
+    def __init__(self, mode, arm):
+        self.mode = mode
+        self.arm = arm
+        self.turn = 0
+
+    async def stream_fast_action(self, prompt_text, image_paths):
+        self.turn += 1
+        if self.mode == "primitive" and self.turn == 1:
+            yield "move 0.46 0.08 0.25\n"
+            await self.arm.halfway.wait()
+            yield "move 0.46 0.14 0.25\n"
+            # The runtime has queued line two. Let the first motion finish.
+            self.arm.finish_waypoint()
+        elif self.mode == "delta" and self.turn <= 2:
+            target = 0.08 if self.turn == 1 else 0.14
+            dy = target - self.arm.y
+            yield f"move_delta 0 {dy:+.3f} 0 0 0 0\n"
+        else:
+            yield 'done "Above blue"\n'
+
+
+async def compare_modes(runs_dir=Path("outputs/demo")):
+    print("DuplexRUA | same goal, scripted model and Y axis | CPU only")
+    histories = {}
+    for mode in ("primitive", "delta"):
+        print(f"\n[{mode}] y = 0.000 -> +0.140 m")
+        arm = ComparisonArm()
+        history = RuaHistoryStore(runs_dir)
+        cfg = RuaRuntimeConfig(
+            control_mode=mode, reflect_on_done=False, post_action_settle_s=0, delta_min_period_s=0
+        )
+        runtime = RuaRuntime(arm, ComparisonModel(mode, arm), history=history, cfg=cfg)
+        runtime.on_event(show_comparison)
+        await runtime.start()
+        result = await asyncio.wait_for(runtime.switch_command(BLUE, source="demo", wait=True), timeout=5)
+        if result["status"] != "completed" or abs(arm.y - 0.14) > 1e-6:
+            raise RuntimeError(f"{mode} stopped at y={arm.y}: {result}")
+        histories[mode] = history
+        print(f"Logs in {history.root}")
+    return histories
+
+
+def show_comparison(event: RuaEvent):
+    data = event.data
+    if event.kind == "llm.delta":
+        print(f"  model turn {data['step']}    {data['delta'].strip()}")
+    elif event.kind == "action.emit":
+        print(f"  dispatch        {data['raw']}")
+    elif event.kind == "goal.finished":
+        show_event(event)
+
+
 if __name__ == "__main__":
-    asyncio.run(run_demo())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare", action="store_true", help="Compare queued moves with delta updates")
+    asyncio.run(compare_modes() if parser.parse_args().compare else run_demo())

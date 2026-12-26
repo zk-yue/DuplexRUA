@@ -40,12 +40,16 @@ Open [the dashboard](http://127.0.0.1:8770), send a goal and switch to a second 
 
 The selected provider receives instructions, camera images, robot state and conversation history. The Codex client uses a local app-server process that may send content to a remote model. Account charges may apply. Only use trusted endpoints and keep API keys out of logs and command lines.
 
-### Switch a stacking goal
+### Switch a stacking goal in either control mode
 
 ```bash
-./run.sh rua --headless --scene stack --no-randomize --auto-demo \
-  --switch-trigger on_approach --video outputs/switch.mp4
+./run.sh rua --headless --scene stack --control-mode primitive --no-randomize --auto-demo \
+  --switch-trigger on_approach --video outputs/primitive.mp4
+./run.sh rua --headless --scene stack --control-mode delta --no-randomize --auto-demo \
+  --switch-trigger on_approach --video outputs/delta.mp4
 ```
+
+Run one command at a time. Watch [the reference runs](https://zk-yue.github.io/DuplexRUA/#experiments) or inspect `events.jsonl` after `goal.preempted`. Compare the `step` values on `action.emit` within the new epoch. In the recorded primitive run, the pick and place share a step. In the delta run, each motion or grip has its own step. The number of turns can change with observations and model latency.
 
 The default scenario redirects a red-on-green request to blue-on-green. Try `on_grasp` to trigger the switch after lifting or `delay --switch-delay-s 1.5` to switch after motion begins. Set `--initial-goal` and `--switched-goal` to change the instructions.
 

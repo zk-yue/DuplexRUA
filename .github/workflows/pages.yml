@@ -7,6 +7,7 @@ on:
       - "docs/index.html"
       - "docs/explainer.css"
       - "docs/explainer.js"
+      - "docs/replay.js"
       - "docs/media/**"
       - "docs/previews/**"
       - ".github/workflows/pages.yml"
@@ -38,9 +39,10 @@ jobs:
         working-directory: docs
         run: |
           mkdir -p ../_site/media ../_site/previews
-          cp index.html explainer.css explainer.js ../_site/
+          cp index.html explainer.css explainer.js replay.js ../_site/
           cp media/{start.webp,stack.mp4,switch.mp4} ../_site/media/
-          cp previews/{switch,conveyor}.webp ../_site/previews/
+          cp media/isaac-{primitive,delta,conveyor}.mp4 ../_site/media/
+          cp previews/{switch,conveyor,modes}.webp ../_site/previews/
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: _site

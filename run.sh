@@ -15,6 +15,7 @@ usage() {
 DuplexRUA • A Real-Time Full-Duplex Inference Framework for Robot-Use Agents
 
 ./run.sh demo                             Interrupt a scripted action locally (CPU only)
+./run.sh demo --compare                   Compare primitive and delta on one goal (CPU only)
 ./run.sh test [PYTEST_ARGS...]            Run offline tests
 ./run.sh assets                           Fetch and verify the Isaac Sim 4.5 robot models
 ./run.sh check                            Check the simulation environment without starting Kit

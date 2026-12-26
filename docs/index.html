@@ -4,10 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DuplexRUA · 机器人如何边想边动？</title>
-  <meta name="description" content="通过可交互的机械臂堆叠演示，理解 DuplexRUA 的流式推理、异步执行、实时抢占、双模式推理与持续视觉反馈。">
+  <meta name="description" content="切换 primitive 动作原语与 delta 六自由度增量控制，观察模型推理与机械臂运动如何并行，再用 Isaac Lab 双路录像逐轮核对指令。">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cpath fill='%23f45a20' d='M8 6h7L8 34H1zm12 0h7l-7 28h-7zm12 0h7l-7 28h-7z'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="explainer.css">
   <script defer src="explainer.js"></script>
+  <script defer src="replay.js"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="symbols" aria-hidden="true">
@@ -49,7 +50,7 @@
         <div class="intro">
           <div class="eyebrow"><span></span>实时全双工推理框架</div>
           <h1 id="title">机器人如何<br><em>边想边动</em>？</h1>
-          <p>机械臂伸向红块时，模型还在规划怎么放。DuplexRUA 让推理、运动和观察同时进行，你也能中途改抓蓝块。</p>
+          <p id="modeIntro">在原语模式下，Agent 规划抓什么、放哪里。机械臂已经伸向红块，模型还在生成放置指令，你也能中途改抓蓝块。</p>
           <div class="buttons">
             <button type="button" class="primary" id="playDemo"><svg aria-hidden="true"><use href="#play"/></svg><span>播放演示</span></button>
             <button type="button" id="switchGoal"><svg aria-hidden="true"><use href="#switch"/></svg><span>中途换目标</span></button>
@@ -82,6 +83,10 @@
       <div class="timeline">
         <div class="timeline-top">
           <h2><svg aria-hidden="true"><use href="#activity"/></svg>双工时间轴</h2>
+          <div class="selector" id="controlMode" role="group" aria-label="切换时间轴上的控制模式">
+            <button type="button" data-mode="primitive" aria-pressed="true">高层规划 <code>primitive</code></button>
+            <button type="button" data-mode="delta" aria-pressed="false">逐步修正 <code>delta</code></button>
+          </div>
           <div class="time-tools">
             <output id="time" aria-hidden="true"><b>0.0</b> / 12.0 s</output>
             <div class="rate">
@@ -119,19 +124,28 @@
         </div>
         <p id="mediaError" role="alert" hidden>当前浏览器无法解码演示视频，仍可以拖动时间轴查看步骤。请用支持 H.264 的浏览器打开网页。</p>
       </div>
-      <div class="timeline-note">时间轴可拖动，左右箭头可逐步查看。动画时间仅供讲解。</div>
+      <div class="timeline-note">
+        <span>切换模式，比较同一时刻的决策。两种模式共用示意动画，时间和指令仅供讲解。</span>
+        <a id="toRecording" href="#experiments">对照仿真中的实际指令 <svg aria-hidden="true"><use href="#next"/></svg></a>
+      </div>
     </section>
 
     <section class="chapter wrap" id="principles" aria-labelledby="why">
       <div class="eyebrow"><span></span>核心机制</div>
-      <h2 id="why">全双工是怎么实现的？</h2>
-      <p class="lead">动作从模型流向机械臂，观测从机械臂回到模型。两条通道同时工作，新的指令也能随时进入。</p>
+      <div class="lesson-head">
+        <h2 id="why">全双工是怎么实现的？</h2>
+        <div class="selector" id="lessonMode" role="group" aria-label="选择要讲解的控制模式">
+          <button type="button" data-mode="primitive" aria-pressed="true">高层规划 <code>primitive</code></button>
+          <button type="button" data-mode="delta" aria-pressed="false">逐步修正 <code>delta</code></button>
+        </div>
+      </div>
+      <p class="lead">两种模式都能边执行边观察，随时接收新目标。已有可靠的抓放动作时，可以让 Agent 规划动作顺序。需要追踪移动物块时，可以让它逐轮修正位姿。</p>
       <div class="explain">
         <div class="modes" role="group" aria-label="选择一种核心机制">
-          <button type="button" aria-pressed="true"><small>01</small>流式推理<svg aria-hidden="true"><use href="#next"/></svg></button>
+          <button type="button" aria-pressed="true"><small>01</small><span id="actionLesson">流式推理</span><svg aria-hidden="true"><use href="#next"/></svg></button>
           <button type="button" aria-pressed="false"><small>02</small>异步执行<svg aria-hidden="true"><use href="#next"/></svg></button>
           <button type="button" aria-pressed="false"><small>03</small>实时抢占<svg aria-hidden="true"><use href="#next"/></svg></button>
-          <button type="button" aria-pressed="false"><small>04</small>双模式推理<svg aria-hidden="true"><use href="#next"/></svg></button>
+          <button type="button" aria-pressed="false"><small>04</small>快慢推理<svg aria-hidden="true"><use href="#next"/></svg></button>
           <button type="button" aria-pressed="false"><small>05</small>持续视觉反馈<svg aria-hidden="true"><use href="#next"/></svg></button>
         </div>
         <article id="explainCard" aria-live="polite">
@@ -147,24 +161,44 @@
 
     <section class="chapter wrap" id="experiments" aria-labelledby="watch">
       <div class="eyebrow"><span></span>仿真实验</div>
-      <h2 id="watch">在 Isaac Lab 中观察两种抓取任务</h2>
+      <div class="lesson-head">
+        <h2 id="watch">对照录像，看 Agent 每轮决定了什么</h2>
+        <a class="compareLink" href="previews/modes.webp" target="_blank" rel="noopener">并排观看堆叠动图 · 2× <svg aria-hidden="true"><use href="#next"/></svg></a>
+      </div>
+      <p class="lead">两次堆叠实验都在夹爪闭合前改抓蓝块。换目标后，原语模式用了 2 轮快速决策，增量模式用了 29 轮。两次都包含最后的 <code>done</code>，另各有一次视觉复核。两次切换时刻不同，轮次仅供理解动作粒度。</p>
+      <div class="selector" id="recordingTabs" role="group" aria-label="选择仿真录像">
+        <button type="button" data-clip="primitive" aria-pressed="true">堆叠 <code>primitive</code></button>
+        <button type="button" data-clip="delta" aria-pressed="false">堆叠 <code>delta</code></button>
+        <button type="button" data-clip="conveyor" aria-pressed="false">传送带 <code>delta</code></button>
+      </div>
       <div class="experiment">
-        <div class="camera">
-          <img id="recording" src="previews/switch.webp" alt="桌前与腕部视角同时记录机械臂改抓蓝块、将蓝块叠上绿块的过程" loading="lazy">
-        </div>
+        <figure>
+          <div class="camera">
+            <div class="cam-labels"><span>桌前相机</span><span>腕部相机</span></div>
+            <video id="recording" controls muted playsinline preload="metadata" aria-label="原语控制下的堆叠录像" src="media/isaac-primitive.mp4"></video>
+            <div id="playback" hidden>
+              <button type="button" class="small" id="runClip" aria-label="播放仿真录像"><svg aria-hidden="true"><use href="#play"/></svg></button>
+              <input type="range" id="clipSeek" min="0" max="1" value="0" step="0.01" aria-label="仿真录像进度" disabled>
+              <span id="clipClock"></span>
+              <button type="button" class="small" id="expandClip" aria-label="全屏观看录像"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6"/></svg></button>
+            </div>
+            <div class="readout">
+              <div><span id="recordEvent">初始观测</span><span id="recordTime">0.00 s</span></div>
+              <code id="recordCode">把红块叠到绿块上</code>
+            </div>
+          </div>
+          <figcaption>指令旁的时间是模型更新或目标切换时的仿真时间。改目标后，轮次从 1 重新计数。</figcaption>
+        </figure>
         <div class="scene-text">
-          <div class="selector" role="group" aria-label="切换仿真实验">
-            <button type="button" aria-pressed="true">方块堆叠</button>
-            <button type="button" aria-pressed="false">传送带抓取</button>
-          </div>
           <div aria-live="polite">
-            <h3 id="experimentTitle">夹爪还没闭合，目标变了</h3>
-            <p id="experimentBody">仿真进行到 1.17 秒，任务从抓红块变成抓蓝块。看左侧桌前画面里的转向，再看右侧腕部画面里蓝块如何移到夹爪中央。</p>
-            <p id="experimentMode">这里使用动作原语（primitive）。一次抓取包含接近、夹紧和抬升，控制器负责执行具体轨迹。</p>
+            <h3 id="experimentTitle"></h3>
+            <p id="experimentBody"></p>
           </div>
-          <div class="specs">Isaac Lab &nbsp; / &nbsp; UR5 &nbsp; / &nbsp; Robotiq 2F-85</div>
+          <div id="cueList" role="group" aria-label="定位到录像关键时刻并暂停"></div>
+          <small>选取时间点暂停查看，按视频播放键继续。</small>
         </div>
       </div>
+      <p class="specs">Isaac Lab &nbsp; / &nbsp; UR5 &nbsp; / &nbsp; Robotiq 2F-85</p>
     </section>
   </main>
   <footer class="wrap">

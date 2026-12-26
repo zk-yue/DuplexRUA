@@ -4,34 +4,59 @@
 
 [简体中文](README.zh-CN.md) · [Runtime & API](docs/runtime.md) · [Isaac Lab setup](docs/isaac.md) · [Contributing](CONTRIBUTING.md) · [BSD-3-Clause](LICENSE)
 
-DuplexRUA is a **Skydive-inspired** Python framework for changing a robot's goal while it is moving. The agent can start a motion as soon as a command arrives, observe the result, and accept another instruction while inference and execution are in progress.
+DuplexRUA is a **Skydive-inspired** Python framework for changing a robot's goal while it is moving. The arm moves while the model plans the next action. A new observation can change the next motion, and a new instruction can interrupt the current goal.
 
-[Explore the interactive guide in Chinese](https://zk-yue.github.io/DuplexRUA/) to scrub the timeline and redirect the arm mid-motion. For offline use, open [docs/index.html](docs/index.html) in a browser after cloning. No simulator is required.
+[Primitive walkthrough](https://zk-yue.github.io/DuplexRUA/#demo) · [Delta walkthrough](https://zk-yue.github.io/DuplexRUA/?mode=delta#demo) · [Simulation replays](https://zk-yue.github.io/DuplexRUA/#experiments) · [Offline guide in Chinese](docs/index.html)
 
-![The UR5 approaches red, switches to blue and stacks blue on green. Front and wrist views.](docs/previews/switch.webp)
+## One task, two control modes
 
-**“Stack red on green.” → “Actually, stack blue on green.”** The goal changes at 1.17 seconds of simulation time. The arm redirects before closing the gripper. The front view shows the change in trajectory and the wrist view shows the grasp.
+**“Stack red on green.” → “Actually, pick blue.”** In both Isaac Lab runs the goal changes before the gripper closes. Both finish with blue on green. Watch the commands below each view. On the left the agent plans a pick and a placement. On the right it revises the next pose as it moves.
 
-## Try a mid-motion switch on CPU
+![Primitive queues a pick and a placement on the left. Delta repeatedly updates the motion target on the right.](docs/previews/modes.webp)
 
-From the source directory, run the example with Python 3.10 or newer. It uses only the standard library.
+These independent recordings are aligned by elapsed simulation time and play at 2× speed. The counter tracks fast action turns for the current goal and resets at the switch. The left view holds its final frame. Switch times and inference latency differed between runs, so these counts describe only this example.
+
+| | `primitive` · High-level actions | `delta` · Six-axis increments |
+| --- | --- | --- |
+| What the agent decides | Which object to pick and where to place it. The controller handles approach, descent, grasp and lift. | How far to translate or rotate the tool from a fresh observation and matching pose, or when to command the gripper. |
+| What overlaps | The model can stream 1–4 commands per turn. Each complete line enters an ordered queue while generation continues. | Each turn selects one action. A new motion target can replace a move still in flight. |
+| What waits | Placement waits for the pick to succeed. Motion failure discards the rest of the batch before the next observation. | `grip` and `done` wait for the latest move to reach its target. A missed target calls for a correction first. |
+| When to choose it | A reliable skill already handles the motion and the agent needs to sequence skills. | The agent needs to refine alignment, track a moving object or adjust orientation directly. |
+
+### Read the commands after the switch
+
+**Primitive** switches at 1.17 s of simulation time. The first turn for the new goal supplies both lines below. The second reports `done`. These pixels refer to this particular scene.
+
+```text
+pick_pixel 423 281 plane=top
+place_pixel 327 281 plane=top
+```
+
+**Delta** switches at 1.77 s. Each line below comes from a separate observation, on turns 5, 6 and 7 for the new goal. The Y correction shrinks from 11 cm to 6 cm, then the tool descends 6 cm. The six values are XYZ in metres followed by roll, pitch and yaw in degrees.
+
+```text
+move_delta 0 +0.110 0 0 0 0
+move_delta 0 +0.060 0 0 0 0
+move_delta 0 0 -0.060 0 0 0
+```
+
+This delta run took 29 turns after the switch, comprising 26 moves, two gripper commands and one `done`. Both modes support preemption and both runs included a separate visual check after `done`. Control mode determines action granularity. Fast action generation and slower verification are reasoning stages shared by both modes.
+
+## Compare queuing and retargeting on CPU
+
+Run from the checkout with Python 3.10+ and the standard library. No GPU, model key or Isaac Lab installation is needed.
 
 ```bash
+./run.sh demo --compare
 ./run.sh demo
 ```
 
-The [example](examples/interrupt.py) scripts a model stream and a single-axis arm. It uses the actual parser, action queue, cancellation logic and event log. The first stream is still open when the arm starts moving. Halfway to the red target, a new instruction changes its destination.
+The [comparison](examples/interrupt.py) runs the real `RuaRuntime` with a scripted model and a single-axis arm. Both runs start at Y = 0, aim first for 8 cm and finish at 14 cm. Watch what happens at 4 cm.
 
-```text
-goal.started      Hover over red
-  arm             y = -0.060 m
-goal.preempted    Hover over red -> Hover over blue
-goal.started      Hover over blue
-  arm             y = +0.140 m
-goal.finished     Hover over blue completed
-```
+- `primitive` has already received the second command. It waits for the arm to reach 8 cm before dispatching the 14 cm target.
+- `delta` adds 10 cm to the observed 4 cm and immediately replaces the 8 cm target with 14 cm.
 
-This excerpt omits intermediate positions. Inspect `outputs/demo/<session>/events.jsonl` to see how token fragments, commands and motion results interleave.
+Run `./run.sh demo` alone to see a user goal change interrupt the model stream and motion. Both examples log events to `outputs/demo/<session>/events.jsonl` and omit cameras and visual verification.
 
 ## How full-duplex inference works
 
@@ -55,6 +80,7 @@ The wheel contains the inference framework and HTTP dashboard. Use the source ch
 
 ```python
 from duplex_rua import RuaRuntime
+
 
 async def redirect(arm, model, halfway):
     runtime = RuaRuntime(arm, model)
@@ -81,16 +107,17 @@ The reference implementation uses Isaac Lab, PhysX, a UR5 and a Robotiq 2F-85. I
 
 ![The UR5 tracks a moving green cube, picks it from the belt and releases it in the marked zone.](docs/previews/conveyor.webp)
 
-After [setting up Isaac Lab and a vision-capable model](docs/isaac.md), run one scene at a time.
+After [setting up Isaac Lab and a vision-capable model](docs/isaac.md), choose one of the three simulation commands. The first two run the same pre-grasp switch on a fixed layout. The last tracks a moving green cube. Both modes are available in both scenes.
 
 ```bash
 ./run.sh assets
 ./run.sh check
-./run.sh rua --headless --scene stack
-./run.sh rua --headless --scene conveyor --belt-speed 0.03
+./run.sh rua --headless --scene stack --control-mode primitive --no-randomize --auto-demo --switch-trigger on_approach
+./run.sh rua --headless --scene stack --control-mode delta --no-randomize --auto-demo --switch-trigger on_approach
+./run.sh rua --headless --scene conveyor --control-mode delta --belt-speed 0.03 --auto-demo --target-color green
 ```
 
-Open [the local dashboard](http://127.0.0.1:8770) to send goals, interrupt motion and follow both cameras. For a scripted physics baseline without a model provider, use `./run.sh stack --headless --no-randomize --order red,green,blue --demo`.
+Omit `--auto-demo` and open [the local dashboard](http://127.0.0.1:8770) to send goals, interrupt motion and follow both cameras. For a scripted physics baseline without a model provider, use `./run.sh stack --headless --no-randomize --order red,green,blue --demo`.
 
 The animations are excerpts from recorded simulation runs. Simulator object poses support scoring and experiment triggers. The RUA model receives camera images and robot state. The separate manual control API on port 8765 also exposes object poses.
 

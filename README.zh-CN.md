@@ -6,32 +6,57 @@
 
 DuplexRUA 是一个受 Skydive 启发（**Skydive-inspired**）的 Python 框架。模型还在生成后续指令时，机器人就可以执行第一步。运动过程中，智能体能继续观察环境，用户也可以随时打断并更换目标。
 
-打开[中文交互讲解](https://zk-yue.github.io/DuplexRUA/)，拖动时间轴或点「中途换目标」，观察推理和运动怎样配合。克隆后也可以用浏览器打开 [docs/index.html](docs/index.html) 离线体验，无需安装仿真环境。
+[原语模式演示](https://zk-yue.github.io/DuplexRUA/#demo) · [增量模式演示](https://zk-yue.github.io/DuplexRUA/?mode=delta#demo) · [仿真录像与逐轮指令](https://zk-yue.github.io/DuplexRUA/#experiments) · [离线打开讲解页](docs/index.html)
 
-![桌前和腕部相机同步展示机械臂从抓红块切换到抓蓝块，最终把蓝块叠在绿块上](docs/previews/switch.webp)
+## 同一个任务，两种控制模式
 
-**“把红块放到绿块上。” → “改成把蓝块放到绿块上。”** 仿真进行到 1.17 秒时，夹爪尚未闭合，机械臂从红块上方转向蓝块。左侧桌前视角可以看到路径变化，右侧腕部视角可以看到抓取过程。
+**“把红块叠到绿块上。” → “改成抓蓝块。”** 两次 Isaac Lab 实验都在夹爪闭合前切换目标，最后都把蓝块叠在绿块上。看画面下方的指令和轮次，左侧由 Agent 规划抓放，右侧由 Agent 逐步修正末端位置和姿态。
 
-## 先试一次中途换指令
+![左侧 primitive 依次执行抓取和放置，右侧 delta 根据新观测多次调整运动目标](docs/previews/modes.webp)
 
-在源码目录中运行以下命令。只需要 Python 3.10 或更高版本和标准库。
+两段录像按仿真时间对齐，以 2 倍速回放。# 是当前目标下的快速决策轮次，换目标后重新计数。左侧先结束，画面停在最终状态。两次实验的切换时刻和推理延迟不同，轮次仅描述这两次运行。
+
+| | `primitive` 高层动作原语 | `delta` 六自由度增量 |
+| --- | --- | --- |
+| Agent 决定什么 | 抓哪个物块、放在哪里。控制器展开接近、下探、夹紧、抬升等动作。 | 根据最新画面和同期位姿，决定末端下一步平移多少、旋转多少，或单独控制夹爪。 |
+| 怎样边想边动 | 每轮可生成 1～4 条指令。每解析出一条完整指令就入队，动作按序执行，模型可以继续生成。 | 每轮选一条动作。上一段运动还在进行时，新的移动目标就可以替换它。 |
+| 什么时候要等 | 抓取成功才执行排队的放置。运动失败会丢弃同批后续指令，重新观察。 | `grip` 和 `done` 要等最近一次运动到位。若未到位，先修正运动。 |
+| 怎么选 | 已有可靠抓放动作，希望 Agent 专注于任务顺序。 | 需要反复对准、追踪移动目标或直接调整姿态。 |
+
+### 看一次换目标后的模型输出
+
+**原语模式**在仿真第 1.17 秒切换目标。新目标的第 1 轮就给出下面两行，第 2 轮报告 `done`。像素坐标来自这次录像。
+
+```text
+pick_pixel 423 281 plane=top
+place_pixel 327 281 plane=top
+```
+
+**增量模式**在仿真第 1.77 秒切换目标。下面是新目标的第 5、6、7 轮，每行来自一次独立观测。沿 Y 轴的修正量从 11 cm 缩短到 6 cm，接着沿 Z 轴下降 6 cm。六个数依次为 XYZ 位移（米）和滚转、俯仰、偏航增量（度）。
+
+```text
+move_delta 0 +0.110 0 0 0 0
+move_delta 0 +0.060 0 0 0 0
+move_delta 0 0 -0.060 0 0 0
+```
+
+这次增量控制共用了 29 轮，包括 26 次移动、2 次夹爪指令和 1 次 `done`。两种控制模式都支持中途抢占，也都在 `done` 后另做了一次视觉复核。控制模式决定每条动作有多细。快慢推理决定何时生成动作、何时核验结果，两种控制模式都用得到。
+
+## 在 CPU 上复现排队与改向
+
+只需 Python 3.10+ 标准库，在源码根目录运行。无需 GPU、模型密钥或 Isaac Lab。
 
 ```bash
+./run.sh demo --compare
 ./run.sh demo
 ```
 
-[示例](examples/interrupt.py)用脚本模拟模型输出和单轴机械臂，直接调用框架的流式解析、动作队列、抢占和事件记录。第一轮模型输出尚未结束，机械臂就开始向红色目标移动。走到一半，新指令让它从当前位置转向蓝色目标。
+[对照示例](examples/interrupt.py)用脚本模拟模型和单轴机械臂，调用真实的 `RuaRuntime`。两次都从 Y = 0 移到 14 cm，先朝 8 cm 运动。观察走到 4 cm 时发生了什么。
 
-```text
-goal.started      Hover over red
-  arm             y = -0.060 m
-goal.preempted    Hover over red -> Hover over blue
-goal.started      Hover over blue
-  arm             y = +0.140 m
-goal.finished     Hover over blue completed
-```
+- `primitive` 已收到第二条指令，但要等到 8 cm 才下发 14 cm 的目标。
+- `delta` 从观测到的 4 cm 再加 10 cm，立即把目标从 8 cm 改为 14 cm。
 
-上面摘录了关键事件。打开 `outputs/demo/<session>/events.jsonl`，可以逐条查看模型分片、动作下发与执行结果的先后顺序。
+单独执行 `./run.sh demo` 可观察用户更换任务如何中断模型和运动。示例都在 `outputs/demo/<session>/events.jsonl` 中记录事件，省略了相机和视觉复核。
 
 ## 全双工推理如何工作
 
@@ -55,6 +80,7 @@ python -m pip install .
 
 ```python
 from duplex_rua import RuaRuntime
+
 
 async def redirect(arm, model, halfway):
     runtime = RuaRuntime(arm, model)
@@ -81,16 +107,17 @@ async def redirect(arm, model, halfway):
 
 ![机械臂从传送带抓取移动中的绿色方块并放入标记区](docs/previews/conveyor.webp)
 
-[配置 Isaac Lab 和支持图像输入的模型](docs/isaac.md)后，先下载并核验机器人模型，再选择一个场景运行。两个场景默认使用同一个端口。
+[配置 Isaac Lab 和支持图像输入的模型](docs/isaac.md)后，先下载并核验机器人模型，再从三条仿真命令中任选一条。前两条在相同的固定布局下演示抓前换目标，第三条追踪传送带上的绿块。两个场景都支持这两种模式。
 
 ```bash
 ./run.sh assets
 ./run.sh check
-./run.sh rua --headless --scene stack
-./run.sh rua --headless --scene conveyor --belt-speed 0.03
+./run.sh rua --headless --scene stack --control-mode primitive --no-randomize --auto-demo --switch-trigger on_approach
+./run.sh rua --headless --scene stack --control-mode delta --no-randomize --auto-demo --switch-trigger on_approach
+./run.sh rua --headless --scene conveyor --control-mode delta --belt-speed 0.03 --auto-demo --target-color green
 ```
 
-在[本地控制台](http://127.0.0.1:8770)下发任务、切换目标并查看双路画面。若只想验证物理仿真，可运行 `./run.sh stack --headless --no-randomize --order red,green,blue --demo`，无需模型服务。
+去掉 `--auto-demo` 可在[本地控制台](http://127.0.0.1:8770)手动下发任务、切换目标并查看双路画面。若只想验证物理仿真，可运行 `./run.sh stack --headless --no-randomize --order red,green,blue --demo`，无需模型服务。
 
 页面动图来自已有仿真录像。仿真器提供的方块真值用于评估和实验触发，RUA 模型接收图像与机器人状态。独立的手动控制 API 使用 8765 端口，也会返回方块位姿。
 

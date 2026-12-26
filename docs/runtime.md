@@ -32,12 +32,20 @@ sequenceDiagram
 
 A call to `switch_command` creates an incrementing goal ID (`epoch`). It normally returns as soon as the new task starts. Pass `wait=True` to await the result. On replacement, the runtime signals the motion backend, interrupts the current model turn, cancels the previous task and starts a new one. The UR5 adapter processes a stop on its next control tick. It maintains the last gripper command and holds the measured pose until a new target arrives.
 
-There are two distinct choices in the loop.
+### Control modes
+
+Use [the same stacking task](https://zk-yue.github.io/DuplexRUA/#experiments) to compare the two paths. Select one with `--control-mode` at launch. The Isaac launcher defaults to `primitive` for stacking and `delta` for the conveyor. When constructing `RuaRuntimeConfig` directly, the default is always `primitive`.
 
 | Control mode | How commands reach the arm |
 | --- | --- |
 | `primitive` | The [line parser](../duplex_rua/parser.py) buffers partial tokens. A worker executes complete commands in order while the remaining response streams in. A failed motion discards later commands in that batch. |
 | `delta` | Each update selects one action. A new six-axis target can supersede a movement that is still in progress. A `grip` or `done` command waits for the previous motion to reach its target. |
+
+Run `./run.sh demo --compare` for a scripted comparison on CPU. In one primitive turn the arm receives absolute Y targets of 8 cm and 14 cm. It reaches 8 cm first. In delta mode the next turn sees the arm at 4 cm and requests +10 cm, replacing the 8 cm target in flight. This update keeps the same goal ID. A new user instruction would instead start a new goal.
+
+The [delta loop](../duplex_rua/runtime.py#L1424) computes translation from the pose paired with the image. If the arm has already travelled beyond the requested position along that axis during inference, it holds the live position on that axis. A zero increment also holds the live position. Each update is a target for the controller, which can take multiple ticks to get there.
+
+### Reasoning stages
 
 Both control modes use fast action generation and slower visual verification. `FAST_ACTION` produces plain text. `LOW_THINK_REFLECT` returns a [JSON decision](../duplex_rua/reflection.py) containing `task_completed`, `should_continue`, `next_action_plan` and `reason`. A `done` action normally triggers a fresh check. Primitive mode also requests reflection after a failure, escalation or a burst of steps.
 

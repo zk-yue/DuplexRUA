@@ -10,6 +10,11 @@
   const stack = $('#stack');
   const change = $('#change');
   let movie = stack;
+  let control = 'primitive';
+  const modeButtons = all('[data-mode]');
+  const primitiveIntro = $('#modeIntro').textContent;
+  const note = $('.timeline-note span');
+  const defaultNote = note.textContent;
   let raf = 0;
   let lastCaption;
   let bars = [];
@@ -63,6 +68,72 @@
     ...endCaptions
   ];
 
+  // The two explanations share the same geometry and clock so the reader
+  // can hold a pose constant. The actual model turns are in replay.js.
+  const deltaApproach = [
+    [0, '确定方向', '第一轮只决定末端朝哪里移动。move_delta 的前 3 个数是 XYZ 位移（米），后 3 个是滚转、俯仰和偏航增量（度）。'],
+    [1.25, '边走边看', '机械臂开始移动，模型又拿到一帧画面和同期位姿。它可以趁机械臂还在移动时计算下一次修正。'],
+    [2.35, '更新目标', '新的 move_delta 可以替换尚未到达的移动目标。靠近物块后缩短步长，同一任务内的修正无需切换目标物。']
+  ];
+  const deltaRelease = [
+    [9.58, '到位再松开', '确认末端到位后，执行单独一轮的 grip open。若上一步没有到位，先发移动指令修正。'],
+    [9.97, '撤离再检查', '模型根据新画面给出向上的位移。done 也会等最后一次移动到位，随后再用图像核验。'],
+    ...endCaptions.slice(1)
+  ];
+  const redDelta = [
+    ...deltaApproach,
+    [3.5, '逐步下降', '观察腕部画面，确认夹爪对准红块。每一轮只给出一个增量，越接近抓取高度，下降幅度越小。'],
+    [4.65, '到位再抓', 'grip grasp 单独占一轮。即便模型已发出夹紧请求，控制器也要先确认最后一次移动到位。'],
+    [5.1, '向上抬起', '观察夹爪和物块，再给出向上的 Z 轴增量。抓取、抬升、平移分别决策。'],
+    [6.6, '横向对准', '模型继续用画面判断绿块的位置，反复更新平移目标。'],
+    [8.35, '调整高度', '对齐后再逐步降低高度。模型根据每次观测决定还要下降多少。'],
+    ...deltaRelease
+  ];
+  const blueDelta = [
+    ...deltaApproach,
+    [3.5, '实时抢占', '用户改抓蓝块。运行时中断当前推理和动作，给新任务分配新编号。之前任务的修正量不再生效。'],
+    [4.38, '从原位转向', '用新画面估算蓝块的方向，给出下一段位移。后续每次观测都可以修正移动目标。'],
+    [5.76, '对准蓝块', '蓝块进入夹爪下方。模型检查腕部画面，分几轮降低 Z 轴高度。'],
+    [6.62, '到位再抓', '模型单独发出 grip grasp。只有最后一次移动成功到位，控制器才闭合夹爪。'],
+    [6.95, '向上抬起', '夹爪闭合后，再根据物块和末端状态给出向上的 Z 轴增量。'],
+    [8.03, '横向对准', '继续观察绿块，调整横向位移。新的移动目标可以在旧目标到达前接管运动。'],
+    [8.86, '调整高度', '观察两块的相对位置，逐步下放蓝块，准备松开夹爪。'],
+    ...deltaRelease
+  ];
+
+  function currentCaptions() {
+    if (control === 'delta') return movie === change ? blueDelta : redDelta;
+    return movie === change ? blueCaptions : redCaptions;
+  }
+
+  // One band per illustrative model update. Each label is the decision
+  // produced by that turn, so motion follows the end of its band.
+  function deltaPlan(alt) {
+    const targets = [
+      [1.25, '接近'], [2.35, '修正'], [3.5, '对准'],
+      ...(alt
+        ? [[4.38, '转向'], [5.1, '修正'], [5.76, '下降'], [6.15, '微调'], [6.62, '夹紧'], [7.03, '抬升'], [8.03, '平移'], [8.86, '下降']]
+        : [[4.1, '微调'], [4.65, '夹紧'], [5.18, '抬升'], [5.9, '抬升'], [6.6, '平移'], [7.45, '对准'], [8.35, '下降']]),
+      [9.2, '微调'], [9.58, '松开'], [9.97, '撤离'], [10.87, '完成']
+    ];
+    const bands = targets.map(([end, label], i) => [i ? targets[i-1][0] : 0, end, label, label]);
+    // On narrow screens group the decisions by stage, retaining the count.
+    if ($('#scrub').clientWidth < 530) {
+      const stages = alt
+        ? [[3, '对准'], [6, '转向'], [8, '夹取'], [11, '转移'], [bands.length, '放下']]
+        : [[3, '对准'], [5, '夹取'], [7, '抬升'], [10, '转移'], [bands.length, '放下']];
+      let start = 0;
+      const groups = stages.map(([stop, title]) => {
+        const count = '×' + (stop - start);
+        const row = [bands[start][0], bands[stop - 1][1], title + ' ' + count, count];
+        start = stop;
+        return row;
+      });
+      return [...groups, verification];
+    }
+    return [...bands, verification];
+  }
+
   for (let t = 0; t <= duration; t += 2) {
     const tick = document.createElement('span');
     tick.style.left = (t / duration * 100) + '%';
@@ -81,8 +152,8 @@
       const px = width * portion;
       const font = width > 750 ? 13 : 12;
       item.textContent = px >= label.length * font + 8 ? label :
-        px >= short.length * 11 + 2 ? short : '';
-      if (!item.textContent) {
+        px >= short.length * (short.startsWith('×') ? 7 : 11) + 4 ? short : '';
+      if (!item.textContent && px >= 16) {
         const icon = label === '视觉复核' ? 'eye' : 'wave';
         item.innerHTML = '<svg aria-hidden="true"><use href="#' + icon + '"/></svg>';
       }
@@ -101,17 +172,21 @@
       ? [[1.25,3.5,'接近'], [3.5,5.76,'转向'], [5.76,8.03,'夹取'], [8.03,10.87,'放下']]
       : [[1.25,3.5,'接近'], [3.5,6.6,'抓起'], [6.6,10.87,'放到绿块上']];
     const labels = row => [row[0],row[1],row[2],row[2].slice(0,2)];
-    makeLane($('#inference'), [...plan.map(labels), verification]);
+    makeLane($('#inference'), control === 'delta' ? deltaPlan(alt) : [...plan.map(labels), verification]);
     makeLane($('#motion'), motion.map(labels));
   }
 
   function drawLanes() {
     const alt = movie === change;
     bars = [];
+    note.textContent = control === 'delta' && $('#scrub').clientWidth < 530
+      ? '橙色 ×N 表示这一段包含 N 轮决策。两种模式共用示意动画。'
+      : defaultNote;
     if ($('#scrub').clientWidth < 365) {
       compactLanes(alt);
     } else {
-      makeLane($('#inference'), alt ? bluePlan : [...redPlan, verification]);
+      const plan = alt ? bluePlan : [...redPlan, verification];
+      makeLane($('#inference'), control === 'delta' ? deltaPlan(alt) : plan);
       makeLane($('#motion'), alt ? blueMotion : redMotion);
     }
     $('#branchMark').hidden = !alt;
@@ -124,7 +199,7 @@
     const t = Math.min(duration, Math.max(0, time));
     const alt = movie === change;
     const switched = alt && t >= branch;
-    const captions = alt ? blueCaptions : redCaptions;
+    const captions = currentCaptions();
     const caption = captions.filter(([start]) => t >= start).at(-1);
     if (lastCaption !== caption) {
       lastCaption = caption;
@@ -225,7 +300,7 @@
     controls();
   }
   function step(offset) {
-    const captions = movie === change ? blueCaptions : redCaptions;
+    const captions = currentCaptions();
     const adjacent = captions[captions.indexOf(lastCaption) + offset];
     if (adjacent) pauseAt(adjacent[0]);
   }
@@ -236,7 +311,7 @@
   new ResizeObserver(drawLanes).observe($('#scrub'));
   document.addEventListener('visibilitychange', () => { if (document.hidden) movie.pause(); });
 
-  const lessons = [
+  const primitiveLessons = [
     {
       q: '模型还没说完，为什么机械臂已经动了？',
       a: '原语模式下，解析器先把零碎的文本拼起来。收到换行后，它就能把一条完整指令送入队列。比如 CPU 示例里的「mo」还不能执行，拼成下面这一行后，机械臂就能开始移动。',
@@ -268,11 +343,27 @@
       source: 'isaac/rua/realtime_sim.py', line: 794, time: 4.4, switched: true
     }
   ];
+  const deltaLessons = [
+    {
+      q: '一轮只决定一步，机械臂为什么还能连续运动？',
+      a: '增量模式等这一轮文本收完，再选一条动作。控制器向目标移动时，模型已经可以读取下一帧，判断还要往哪个方向调整。下例是一条沿 Y 轴移动 6 厘米的指令。',
+      nodes: [['观测', 'RGB + pose'], ['本轮指令', 'move_delta 0 0.06 0 0 0 0'], ['更新目标', 'action.emit']],
+      source: 'duplex_rua/runtime.py', line: 1378, time: 1.25
+    },
+    {
+      q: '新的位移量该从哪里算？',
+      a: '从拍照时的位姿算。比如拍照时 Y 是 4 厘米，模型给出 +10 厘米，目标就是 14 厘米。推理期间即使已经走到 6 厘米，目标仍然是 14 厘米。如果已经沿这个方向超过目标，控制器会保持该轴当前位置。',
+      nodes: [['拍照时', 'Y = 4 cm'], ['推理结果', 'ΔY = +10 cm'], ['目标', 'Y = 14 cm']],
+      source: 'duplex_rua/runtime.py', line: 1424, time: 2.35
+    },
+    ...primitiveLessons.slice(2)
+  ];
+  const lessons = {primitive: primitiveLessons, delta: deltaLessons};
   let lesson = 0;
   const modes = all('.modes button');
   function choose(index) {
     lesson = index;
-    const info = lessons[index];
+    const info = lessons[control][index];
     modes.forEach((b,i) => b.setAttribute('aria-pressed', i === index));
     $('#question').textContent = info.q;
     $('#answer').textContent = info.a;
@@ -284,38 +375,31 @@
     $('#source span').textContent = info.source.split('/').at(-1) + ' · L' + info.line;
   }
   modes.forEach((button, i) => button.addEventListener('click', () => choose(i)));
-  choose(0);
+  function selectControl(next) {
+    if (control === next) return;
+    control = next;
+    movie.pause();
+    modeButtons.forEach(button => button.setAttribute('aria-pressed', button.dataset.mode === next));
+    $('#modeIntro').textContent = next === 'primitive' ? primitiveIntro :
+      '在增量模式下，Agent 每轮只决定下一步怎么动。机械臂还在移动，模型就能看新画面、改方向、调步长。';
+    $('#actionLesson').textContent = next === 'primitive' ? '流式推理' : '逐轮决策';
+    drawLanes();
+    choose(lesson);
+  }
+  modeButtons.forEach(button => button.addEventListener('click', () => selectControl(button.dataset.mode)));
+  if (new URLSearchParams(location.search).get('mode') === 'delta') selectControl('delta');
+  else choose(0);
   $('#jump').addEventListener('click', () => {
-    const info = lessons[lesson];
+    const info = lessons[control][lesson];
     selectMovie(info.switched ? change : stack, info.time);
     $('#playDemo').focus({preventScroll: true});
     $('#demo').scrollIntoView();
   });
 
-  const experiments = [
-    {
-      title: $('#experimentTitle').textContent,
-      body: $('#experimentBody').textContent,
-      mode: $('#experimentMode').textContent,
-      alt: $('#recording').alt, path: 'switch'
-    },
-    {
-      title: '传送带一直在动，抓取点也要跟着变',
-      body: '观察绿色方块沿传送带移动时，夹爪怎样靠近、抓起它，再把它放到标记区。模型上一次看到的位置，可能已经落在方块后面。',
-      mode: '这里使用六自由度增量（delta）。每轮选一个位置和姿态修正量，新运动目标可以覆盖旧目标。夹爪开合与完成指令则要等运动到位。',
-      alt: '传送带上，机械臂取走移动中的绿色方块，放入标记区', path: 'conveyor'
-    }
-  ];
-  const tabs = all('.selector button');
-  tabs.forEach((button, i) => button.addEventListener('click', () => {
-    tabs.forEach((b, j) => b.setAttribute('aria-pressed', i === j));
-    const info = experiments[i];
-    $('#experimentTitle').textContent = info.title;
-    $('#experimentBody').textContent = info.body;
-    $('#experimentMode').textContent = info.mode;
-    $('#recording').src = 'previews/' + info.path + '.webp';
-    $('#recording').alt = info.alt;
-  }));
+  $('#toRecording').addEventListener('click', () => {
+    movie.pause();
+    document.querySelector('[data-clip="' + control + '"]').click();
+  });
 
   const links = all('nav a');
   function highlight() {
