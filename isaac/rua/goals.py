@@ -266,7 +266,7 @@ def evaluate_rua_goal(
         l_p = np.asarray(l_pos, dtype=np.float64)
         xy_err = float(np.linalg.norm(u_p[:2] - l_p[:2]))
         z_target = l_p[2] + cube_size
-        z_err = abs(float(u_p[2]) - z_target)
+        z_err = abs(float(u_p[2]) - float(z_target))
         u_tilt = _cube_tilt_deg(u_quat)
         l_tilt = _cube_tilt_deg(l_quat)
         base_on_table = abs(float(l_p[2]) - (ground_height + cube_size * 0.5)) <= DEFAULT_Z_TOL
@@ -298,8 +298,9 @@ def evaluate_rua_goal(
             metrics={
                 "upper": parsed.upper,
                 "lower": parsed.lower,
-                "stacked": stacked,
-                "released": released,
+                "target_pos": [round(float(v), 4) for v in u_p],
+                "stacked": bool(stacked),
+                "released": bool(released),
                 "other_on_table": other_on_table,
                 "xy_err_m": round(xy_err, 4),
                 "z_err_m": round(z_err, 4),

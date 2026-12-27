@@ -1,21 +1,25 @@
 """DuplexRUA runtime for streaming actions, visual feedback and preemption.
 
-The reference task prompts include RGB frames and robot state. Ground-truth
+The shared prompts include RGB frames and robot state. Ground-truth
 object poses stay in the adapter for scoring and scripted switching triggers.
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from .commands import is_home_command
+from .delta import DeltaServo, GripRecord, parse_delta_turn
 from .history import RuaHistoryStore
-from .interfaces import PreemptibleSim, RuaLLM
+from .interfaces import PreemptibleSim, RuaLLM, RuaPlanner, RuaUnderstanding
 from .parser import RuaLineParser
+from .planning import PlanningMemory, PlanUpdate, ToolState
+from .prompts import DELTA_PLANNER_HINT, fast_action_prompt, reflection_prompt
 from .types import (
     CONVEYOR_PRESET_COMMANDS,
     DEFAULT_PRESET_COMMANDS,
@@ -24,8 +28,9 @@ from .types import (
     RuaEvent,
     RuaFrameBundle,
     RuaReflection,
-    format_ts,
+    TaskContext,
 )
+from .understanding import CONTEXT_MAX_AGE_S, UnderstandingState, sample_clip, sample_pass
 
 
 @dataclass
@@ -39,6 +44,30 @@ class RuaRuntimeConfig:
     delta_speed_scale: float = 0.55
     delta_max_step_m: float = 0.12
     delta_min_period_s: float = 0.25
+    max_consecutive_invalid_actions: int = 3
+    planner_interval_s: float = 3.0
+    planner_max_age_s: float = 8.0
+    understanding_timeout_s: float | None = None
+    understanding_window_s: float = 0.8
+    understanding_control_wait_s: float = 0.0
+    understanding_mode: Literal["auto", "brief", "replay"] = "auto"
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.delta_max_step_m) or self.delta_max_step_m <= 0:
+            raise ValueError("Delta step limit must be finite and positive")
+        if self.understanding_mode not in ("auto", "brief", "replay"):
+            raise ValueError("Unknown task understanding mode")
+        if not math.isfinite(self.understanding_window_s) or self.understanding_window_s <= 0:
+            raise ValueError("Observation window must be finite and positive")
+        if self.understanding_timeout_s is not None and (
+            not math.isfinite(self.understanding_timeout_s) or self.understanding_timeout_s <= 0
+        ):
+            raise ValueError("Understanding timeout must be finite and positive when specified")
+        if not math.isfinite(self.understanding_control_wait_s) or self.understanding_control_wait_s < 0:
+            raise ValueError("Control wait must be finite and nonnegative")
+        for value in (self.planner_interval_s, self.planner_max_age_s):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("Planner interval and maximum observation age must be finite and positive")
 
 
 class RuaRuntime:
@@ -49,13 +78,43 @@ class RuaRuntime:
         sim: PreemptibleSim,
         llm: RuaLLM,
         *,
+        planner: RuaPlanner | None = None,
+        understanding: RuaUnderstanding | None = None,
         history: RuaHistoryStore | None = None,
         cfg: RuaRuntimeConfig | None = None,
     ):
+        if planner is llm:
+            raise ValueError("The planner needs an independent model session")
         self.sim = sim
         self.llm = llm
         self.history = history or RuaHistoryStore()
         self.cfg = cfg or RuaRuntimeConfig()
+        # Older simulation adapters expose the same phases under a conveyor-specific name.
+        self._submit_observation_pass = getattr(sim, "submit_observation_pass", None) or getattr(
+            sim, "submit_conveyor_pass", None
+        )
+        if self.cfg.understanding_mode == "replay":
+            if understanding is None or not callable(self._submit_observation_pass):
+                raise ValueError("Replay requires an understanding session and a repeatable simulator")
+        if understanding is not None:
+            if understanding is llm or understanding is planner:
+                raise ValueError("Task understanding needs an independent model session")
+            if self.cfg.understanding_control_wait_s:
+                raise ValueError("Control wait and task understanding are mutually exclusive")
+        self.understanding = understanding
+        self._initial = UnderstandingState(
+            0, understanding is not None, replay=self.cfg.understanding_mode == "replay"
+        )
+        self._fast_needs_reset = False
+        self._fast_reset_task: asyncio.Task[None] | None = None
+        self._understanding_lock = asyncio.Lock()
+        self._understanding_needs_reset = False
+        self.planner = planner
+        self._planning = PlanningMemory(0, self.cfg.planner_max_age_s)
+        self._lifecycle_lock = asyncio.Lock()
+        self._planner_lock = asyncio.Lock()
+        self._planner_needs_reset = False
+        self._background_tasks: set[asyncio.Task[None]] = set()
 
         self._state: str = "idle"  # idle | running | stopping
         self._goal_epoch: int = 0
@@ -63,7 +122,6 @@ class RuaRuntime:
         self._active_task: asyncio.Task[dict[str, Any]] | None = None
         self._scenario_task: asyncio.Task[dict[str, Any]] | None = None
         self._cancel_event = asyncio.Event()
-        self._last_interrupt_summary: str = ""
         self._last_preempt_ms: float | None = None
         self._last_reflection: RuaReflection | None = None
         self._last_say: str = ""
@@ -83,6 +141,8 @@ class RuaRuntime:
 
         # Per-goal real-time benchmark telemetry (offline metrics only; never sent to LLM).
         self._goal_start_wall: float | None = None
+        self._execution_start_wall: float | None = None
+        self._execution_latency_ms: float | None = None
         self._goal_start_sim_t: float | None = None
         self._first_action_latency_ms: float | None = None
         self._grasp_sim_t: float | None = None
@@ -178,6 +238,8 @@ class RuaRuntime:
         self._callbacks.append(cb)
 
     async def _emit(self, kind: str, **data: Any) -> None:
+        if self.planner and kind in ("action.emit", "action.result"):
+            self._planning.record_action(kind, data)
         ev = RuaEvent(kind=kind, data=data)
         self.history.log_event(ev)
         ev_dict = ev.to_dict()
@@ -198,6 +260,8 @@ class RuaRuntime:
 
     def _reset_realtime_metrics(self) -> None:
         self._goal_start_wall = time.perf_counter()
+        self._execution_start_wall = None
+        self._execution_latency_ms = None
         self._goal_start_sim_t = self._sim_time_s()
         self._first_action_latency_ms = None
         self._grasp_sim_t = None
@@ -209,6 +273,10 @@ class RuaRuntime:
     def _mark_first_physical_action(self) -> None:
         if self._first_action_latency_ms is None and self._goal_start_wall is not None:
             self._first_action_latency_ms = round((time.perf_counter() - self._goal_start_wall) * 1000.0, 1)
+            if self._execution_start_wall is not None:
+                self._execution_latency_ms = round(
+                    (time.perf_counter() - self._execution_start_wall) * 1000, 1
+                )
 
     def _update_realtime_metrics(self, goal: str) -> dict[str, Any]:
         proprio = self.sim.get_proprioception()
@@ -251,6 +319,7 @@ class RuaRuntime:
             "belt_speed_mps": conv.get("speed_mps") if isinstance(conv, dict) else None,
             "belt_running": conv.get("running") if isinstance(conv, dict) else None,
             "first_action_latency_ms": self._first_action_latency_ms,
+            "execution_first_action_ms": self._execution_latency_ms,
             "time_to_grasp_s": time_to_grasp,
             "time_to_complete_s": time_to_complete,
             "target_missed": self._target_missed,
@@ -272,6 +341,21 @@ class RuaRuntime:
             "scene": self.cfg.scene,
             "model": self.llm.model,
             "control_mode": self.cfg.control_mode,
+            "spatial_mode": getattr(self.sim, "spatial_mode", "rgb"),
+            "planner": self._planning.status(self.planner),
+            "understanding": {
+                **self._initial.status(),
+                "requested_mode": self.cfg.understanding_mode,
+                "model": getattr(self.understanding, "model", None),
+            },
+            "usage": {
+                key: dict(client.total_usage) if getattr(client, "total_usage", None) is not None else None
+                for key, client in (
+                    ("fast", self.llm),
+                    ("planner", self.planner),
+                    ("understanding", self.understanding),
+                )
+            },
             "perception_mode": "vision_only_real_world",
             "goal_epoch": self._goal_epoch,
             "current_goal": self._current_goal,
@@ -294,6 +378,8 @@ class RuaRuntime:
     async def control_conveyor(
         self, *, running: bool | None = None, speed: float | None = None
     ) -> dict[str, Any]:
+        if self._initial.replay and self._initial.execution_sim_t is None and self._state == "running":
+            raise ValueError("Stop the observation pass before changing the belt")
         ctrl_fn = getattr(self.sim, "submit_conveyor_control", None)
         if not callable(ctrl_fn):
             return {"supported": False}
@@ -303,10 +389,27 @@ class RuaRuntime:
 
     # ------------------------------------------------------------------ Lifecycle & Preemption
     async def start(self) -> None:
-        await self.llm.start()
+        await asyncio.gather(
+            *(client.start() for client in (self.llm, self.planner, self.understanding) if client is not None)
+        )
         self.sim.set_hud("DuplexRUA (1:1 Realtime · Vision-Only)", "IDLE", completed=False)
         self._sync_hud(phase="待机", phase_color="idle", current_action="等待指令")
         await self._emit("runtime.ready", model=self.llm.model, session_id=self.history.session_id)
+
+    async def aclose(self) -> None:
+        """Stop motion before tearing down model transports."""
+        await self.stop_current(reason="shutdown")
+        for task in self._background_tasks:
+            task.cancel()
+        if self._background_tasks:
+            await asyncio.gather(*self._background_tasks, return_exceptions=True)
+        await asyncio.gather(
+            *(
+                client.aclose()
+                for client in (self.llm, self.planner, self.understanding)
+                if client is not None
+            )
+        )
 
     def _cancel_background_scenario(self) -> None:
         # A manual command can arrive even before a scheduled scenario starts.
@@ -317,17 +420,26 @@ class RuaRuntime:
 
     async def stop_current(self, reason: str = "user_stop") -> float:
         """Immediately preempt any active LLM turn and physical robot motion."""
+        async with self._lifecycle_lock:
+            return await self._stop_current(reason)
+
+    async def _stop_current(self, reason: str) -> float:
         t0 = time.perf_counter()
         self._cancel_background_scenario()
         self._cancel_event.set()
         self.sim.preempt_motion(reason=reason)
-        await self.llm.interrupt_active_turn()
         task = self._active_task
         if task is not None and not task.done():
             self._state = "stopping"
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.gather(task, self.llm.interrupt_active_turn(), return_exceptions=True)
+        else:
+            await self.llm.interrupt_active_turn()
         self._active_task = None
+        self._planning = PlanningMemory(self._goal_epoch, self.cfg.planner_max_age_s)
+        self._initial = UnderstandingState(
+            self._goal_epoch, self.understanding is not None, replay=self.cfg.understanding_mode == "replay"
+        )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self._last_preempt_ms = elapsed_ms
         if reason != "superseded_by_new_command":
@@ -350,13 +462,53 @@ class RuaRuntime:
         if not goal:
             raise ValueError("Command must be non-empty")
 
+        # Only registration is serialized. Waiting for the belt, inference or execution
+        # must never prevent a subsequent stop or replacement from reaching the arm.
+        async with self._lifecycle_lock:
+            receipt = await self._register_goal(goal, source)
+            task = self._active_task
+        if not wait:
+            return receipt
+        assert task is not None
+        try:
+            return await task
+        except asyncio.CancelledError:
+            # A stop can cancel the registered task before it ever enters _drive_goal.
+            if task.cancelled() and (self._cancel_event.is_set() or task is not self._active_task):
+                return {"epoch": receipt["epoch"], "goal": goal, "status": "preempted", "steps": 0}
+            self._preempt_cancelled_goal(receipt["epoch"])
+            raise
+
+    def _preempt_cancelled_goal(self, epoch: int) -> None:
+        # Cancelling a caller awaiting switch_command bypasses stop_current.
+        # A stop, planner interruption or replacement already owns its own cleanup.
+        if epoch != self._goal_epoch or not self._can_plan(self._planning):
+            return
+        observing = self._initial.replay and self._initial.execution_sim_t is None
+        if observing:
+            self._initial.state = "cancelled"
+        self.sim.preempt_motion(reason="replay_cancelled" if observing else "task_cancelled")
+        self._state = "idle"
+
+    def _use_observation_pass(self) -> bool:
+        """Choose how to collect images, independently of what moves in those images."""
+        if self.cfg.understanding_mode != "auto":
+            return self.cfg.understanding_mode == "replay"
+        if self.cfg.understanding_timeout_s is not None or not callable(self._submit_observation_pass):
+            return False
+        # Rewinding requires explicit opt-in by the simulator. Never infer support
+        # from a scene label, a user instruction or an object's measured position.
+        available = getattr(self.sim, "can_replay_observation", None)
+        return callable(available) and available()
+
+    async def _register_goal(self, goal: str, source: str) -> dict[str, Any]:
         self._cancel_background_scenario()
         prev_goal = self._current_goal
         preempted = self._active_task is not None and not self._active_task.done()
         preempt_ms: float | None = None
         if preempted:
             self._preemptions += 1
-            preempt_ms = await self.stop_current(reason="superseded_by_new_command")
+            preempt_ms = await self._stop_current(reason="superseded_by_new_command")
             sw_sim_t = self._sim_time_s()
             reason_cn = (
                 "抓红前转向"
@@ -395,16 +547,15 @@ class RuaRuntime:
 
         self._goal_epoch += 1
         epoch = self._goal_epoch
+        self._planning = PlanningMemory(epoch, self.cfg.planner_max_age_s)
+        observe = self.understanding is not None and not is_home_command(goal)
+        self._initial = UnderstandingState(epoch, observe, replay=observe and self._use_observation_pass())
         self._goals_started += 1
         self._cancel_event.clear()
         self._current_goal = goal
         self._state = "running"
         self._last_reflection = None
         self._reset_realtime_metrics()
-        if self.cfg.scene == "conveyor" and not is_home_command(goal):
-            ctrl_fn = getattr(self.sim, "submit_conveyor_control", None)
-            if callable(ctrl_fn):
-                await asyncio.wrap_future(ctrl_fn(running=True))
         self.history.log_goal(
             goal, epoch=epoch, source=source, preempted_goal=prev_goal if preempted else None
         )
@@ -427,19 +578,8 @@ class RuaRuntime:
         )
 
         self._active_task = asyncio.create_task(
-            (
-                self._run_goal_delta(
-                    goal, epoch=epoch, source=source, preempted_from=prev_goal if preempted else None
-                )
-                if self.cfg.control_mode == "delta"
-                else self._run_goal(
-                    goal, epoch=epoch, source=source, preempted_from=prev_goal if preempted else None
-                )
-            ),
-            name=f"rua-goal-{epoch}",
+            self._drive_goal(goal, epoch=epoch, preempted=preempted), name=f"rua-goal-{epoch}"
         )
-        if wait:
-            return await self._active_task
         return {
             "status": "started",
             "epoch": epoch,
@@ -456,13 +596,18 @@ class RuaRuntime:
         belt_speed: float | None = None,
         belt_running: bool | None = None,
     ) -> dict[str, Any]:
-        """Stop active goal, reset UR5 + cubes, and allocate a clean Codex thread."""
+        """Stop the active goal and ensure model sessions will start with clean context."""
+        async with self._lifecycle_lock:
+            return await self._reset_scene(seed, randomize_cubes, belt_speed, belt_running)
+
+    async def _reset_scene(
+        self, seed: int | None, randomize_cubes: bool, belt_speed: float | None, belt_running: bool | None
+    ) -> dict[str, Any]:
         if self._scenario_task is not None and not self._scenario_task.done():
             self._scenario_task.cancel()
             await asyncio.gather(self._scenario_task, return_exceptions=True)
             self._scenario_task = None
-        await self.stop_current(reason="scene_reset")
-        self._last_interrupt_summary = ""
+        await self._stop_current(reason="scene_reset")
         self._last_say = ""
         self._vlm_updates.clear()
         self._vlm_update_count = 0
@@ -477,7 +622,18 @@ class RuaRuntime:
             reset_kw["belt_running"] = belt_running
         fut = self.sim.submit_reset(**reset_kw)
         await asyncio.wrap_future(fut)
-        await self.llm.reset_thread()
+        if self._fast_reset_task is None or self._fast_reset_task.done():
+            await self._reset_controller(self.cfg.understanding_timeout_s if self.understanding else None)
+        # A cancelled provider may still be unwinding. In that case the next worker
+        # will reset its own context under its lock before using any observations.
+        if self.understanding is not None and not self._understanding_lock.locked():
+            async with self._understanding_lock:
+                await self.understanding.reset_thread()
+                self._understanding_needs_reset = False
+        if self.planner is not None and not self._planner_lock.locked():
+            async with self._planner_lock:
+                await self.planner.reset_thread()
+                self._planner_needs_reset = False
         self.sim.set_hud("DuplexRUA (1:1 Realtime)", "IDLE", completed=False)
         self._sync_hud(phase="待机", phase_color="idle", current_action="场景已重置")
         await self._emit("scene.reset", seed=seed, randomize_cubes=randomize_cubes)
@@ -562,6 +718,20 @@ class RuaRuntime:
             # --auto-demo also runs this coroutine directly, outside _scenario_task.
             return initial_task is self._active_task and not self._cancel_event.is_set()
 
+        # The scenario timer bounds the wait for an execution event. It must
+        # never replace a goal while the observer is still reviewing its first pass.
+        assert initial_task is not None
+        initial = self._initial
+        while still_current() and initial.enabled and initial.wait_ms is None and not initial_task.done():
+            await asyncio.sleep(0.05)
+        if still_current() and initial.failure:
+            return {
+                "initial_goal": initial_goal,
+                "switched_goal": switched_goal,
+                "switch_trigger": "observation_failed",
+                "result": await initial_task,
+            }
+
         t0 = time.monotonic()
         switched_reason = "timeout"
         first_motion_at: float | None = None
@@ -608,6 +778,13 @@ class RuaRuntime:
             await self._emit("scenario.switching", reason=switched_reason, switched_goal=switched_goal)
         # A stop or manual takeover may occur during the grasp delay or an event callback.
         if not still_current():
+            if initial_task is self._active_task and self._planning.stop_reason:
+                return {
+                    "initial_goal": initial_goal,
+                    "switched_goal": switched_goal,
+                    "switch_trigger": "planner_stopped",
+                    "result": await initial_task,
+                }
             return {
                 "initial_goal": initial_goal,
                 "switched_goal": switched_goal,
@@ -629,15 +806,490 @@ class RuaRuntime:
         await self._emit("scenario.completed", **report)
         return report
 
+    async def _reset_controller(self, timeout: float | None = None) -> None:
+        """Never issue new actions on a thread that may still contain an old task summary."""
+        self._fast_needs_reset = True
+        task = self._fast_reset_task
+        if task is None or task.done():
+            task = asyncio.create_task(self.llm.reset_thread(), name="rua-reset-controller")
+            self._fast_reset_task = task
+            self._track_worker(task)
+            # Observe errors even when all callers have timed out or been preempted.
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        # A slow reset may outlive this goal. A replacement must join the same reset.
+        done, _ = await asyncio.wait([task], timeout=timeout)
+        if not done:
+            raise asyncio.TimeoutError("Controller reset exceeded the initial wait budget")
+        task.result()
+        self._fast_needs_reset = False
+
+    # ------------------------------------------------------------------ Parallel visual planning
+    async def _drive_goal(self, goal: str, *, epoch: int, preempted: bool) -> dict[str, Any]:
+        if self.cfg.scene == "conveyor" and not self._initial.replay and not is_home_command(goal):
+            ctrl_fn = getattr(self.sim, "submit_conveyor_control", None)
+            if callable(ctrl_fn):
+                try:
+                    await asyncio.wrap_future(ctrl_fn(running=True))
+                except asyncio.CancelledError:
+                    self._preempt_cancelled_goal(epoch)
+                    return {"epoch": epoch, "goal": goal, "status": "preempted", "steps": 0}
+                except Exception as exc:
+                    self._state = "idle"
+                    await self._emit("error", epoch=epoch, message=type(exc).__name__)
+                    return {"epoch": epoch, "goal": goal, "status": "error", "steps": 0}
+
+        run = self._run_goal_delta if self.cfg.control_mode == "delta" else self._run_goal
+        memory, initial = self._planning, self._initial
+        analyzer = planner = None
+        try:
+            if initial.replay:
+                analyzer = asyncio.create_task(
+                    self._observe_then_replay(goal, memory, initial), name=f"rua-replay-{epoch}"
+                )
+                self._track_worker(analyzer)
+                # No thinking deadline. Keep cancellation independent of the provider's cleanup.
+                await asyncio.wait([analyzer])
+                analyzer.result()
+                if initial.state != "ready" or initial.execution_sim_t is None:
+                    return {
+                        "epoch": epoch,
+                        "goal": goal,
+                        "status": "error",
+                        "error": initial.failure or "replay_failed",
+                        "steps": 0,
+                    }
+            elif self.understanding is not None or self.cfg.understanding_control_wait_s:
+                started = time.monotonic()
+                deadline = self.cfg.understanding_timeout_s
+                control_wait = self.cfg.understanding_control_wait_s
+                # A return-home request bypasses observation but still resets history.
+                if initial.enabled or control_wait:
+                    initial.state = "observing" if initial.enabled else "control"
+                    self._sync_hud(
+                        phase="任务理解" if initial.enabled else "对照等待",
+                        phase_color="blue",
+                        current_action="观察任务场景" if initial.enabled else "等待开始",
+                    )
+                    await self._emit(
+                        "understanding.started",
+                        epoch=epoch,
+                        control=not initial.enabled,
+                        mode="brief" if initial.enabled else "control",
+                    )
+                if initial.enabled:
+                    analyzer = asyncio.create_task(
+                        self._understand(goal, memory, initial, started), name=f"rua-understand-{epoch}"
+                    )
+                    self._track_worker(analyzer)
+                # The fast session may contain a previous goal's one-shot summary.
+                if self._fast_needs_reset:
+                    try:
+                        await self._reset_controller(
+                            None if deadline is None else max(0, started + deadline - time.monotonic())
+                        )
+                    except Exception as exc:
+                        self.sim.preempt_motion(reason="controller_reset_failed")
+                        self._state = "idle"
+                        initial.state = "error"
+                        self._sync_hud(phase="会话重置失败", phase_color="orange", current_action="已停止")
+                        await self._emit(
+                            "error", epoch=epoch, message=f"Controller reset failed ({type(exc).__name__})"
+                        )
+                        return {
+                            "epoch": epoch,
+                            "goal": goal,
+                            "status": "error",
+                            "error": "controller_reset_failed",
+                            "steps": 0,
+                        }
+                if analyzer is not None:
+                    budget = None if deadline is None else max(0, started + deadline - time.monotonic())
+                    done, _ = await asyncio.wait([analyzer], timeout=budget)
+                    reason = initial.state if done else "timeout"
+                    if not done and initial.state == "observing":
+                        # Do not complete a clip with images from an arm that is already moving.
+                        analyzer.cancel()
+                        initial.state = "expired"
+                        await self._emit("understanding.expired", epoch=epoch)
+                elif control_wait:
+                    await asyncio.sleep(max(0, control_wait - (time.monotonic() - started)))
+                    reason = "control"
+                if initial.enabled or control_wait:
+                    initial.wait_ms = round((time.monotonic() - started) * 1000, 1)
+                    await self._emit(
+                        "understanding.released", epoch=epoch, wait_ms=initial.wait_ms, reason=reason
+                    )
+                    self._sync_hud(phase="快速推理", phase_color="purple", current_action="等待最新画面")
+            if not self._can_plan(memory):
+                return {"epoch": epoch, "goal": goal, "status": "preempted", "steps": 0}
+            if self.planner is not None:
+                planner = asyncio.create_task(self._plan_loop(goal, memory), name=f"rua-planner-{epoch}")
+                self._track_worker(planner)
+            self._fast_needs_reset = self.understanding is not None
+            result = await run(goal, epoch=epoch, preempted=preempted)
+            if result["status"] == "preempted":
+                self._preempt_cancelled_goal(epoch)
+        except asyncio.CancelledError:
+            self._preempt_cancelled_goal(epoch)
+            result = {"epoch": epoch, "goal": goal, "status": "preempted", "steps": 0}
+        finally:
+            pending = [task for task in (analyzer, planner) if task and not task.done()]
+            for task in pending:
+                if task is not planner or not memory.stop_reason:
+                    task.cancel()
+            if pending:
+                # Providers can be slow to acknowledge cancellation. Per-client locks and
+                # epoch checks prevent a late result from reaching a replacement goal.
+                await asyncio.wait(pending, timeout=0.1)
+            if initial.state in ("observing", "analyzing", "restoring"):
+                initial.state = "cancelled"
+
+        if memory.stop_reason and memory is self._planning:
+            self._state = "idle"
+            self.sim.set_hud("DuplexRUA", "PLANNER STOP", completed=False)
+            self._sync_hud(phase="慢规划急停", phase_color="orange", current_action=memory.stop_reason)
+            result.update(status="planner_stopped", reason=memory.stop_reason)
+            await self._emit("goal.finished", **result)
+        return result
+
+    def _track_worker(self, worker: asyncio.Task[None]) -> None:
+        self._background_tasks.add(worker)
+        worker.add_done_callback(self._background_tasks.discard)
+
+    async def _observe_then_replay(
+        self, goal: str, memory: PlanningMemory, initial: UnderstandingState
+    ) -> None:
+        """Wait for a complete observation and a valid summary before ever starting pass two."""
+        assert self.understanding is not None
+        epoch = memory.epoch
+        started = time.monotonic()
+        submit = self._submit_observation_pass
+        assert callable(submit)
+
+        def check_active() -> None:
+            if not self._can_plan(memory) or self._initial is not initial:
+                raise asyncio.CancelledError
+
+        async def change_pass(phase: str) -> dict[str, Any]:
+            check_active()
+            result = await asyncio.wrap_future(submit(phase))
+            check_active()
+            if not result.get("ok") or result.get("preempted"):
+                raise RuntimeError("Simulator rejected replay phase")
+            return result
+
+        async def pause() -> None:
+            await change_pass("pause")
+
+        try:
+            check_active()
+            initial.state = "observing"
+            self._sync_hud(phase="第一遍 · 全程观察", phase_color="blue", current_action="机械臂保持静止")
+            await self._emit(
+                "understanding.started",
+                epoch=epoch,
+                control=False,
+                mode="replay",
+                model=self.understanding.model,
+            )
+            first = await change_pass("observe")
+            start, duration = float(first["sim_time_s"]), float(first["duration_s"])
+            if not math.isfinite(start) or not math.isfinite(duration) or duration <= 0:
+                raise ValueError("Invalid observation pass timing")
+            initial.pass_started_s, initial.duration_s = start, duration
+            await self._emit(
+                "understanding.pass_started",
+                epoch=epoch,
+                pass_number=1,
+                sim_time_s=start,
+                duration_s=duration,
+            )
+            clip = await sample_pass(
+                self.sim,
+                self.history,
+                self._format_observation,
+                goal=goal,
+                initial=initial,
+                sim_time=self._sim_time_s,
+                pause=pause,
+            )
+            check_active()
+            initial.state = "analyzing"
+            initial.captured_at = clip.captured_at
+            self._sync_hud(phase="第一遍 · 总结任务", phase_color="purple", current_action="预演已暂停")
+            await self._emit("understanding.sampled", epoch=epoch, samples=clip.samples, images=clip.paths)
+            async with self._understanding_lock:
+                check_active()
+                if self._understanding_needs_reset:
+                    await self.understanding.reset_thread()
+                    check_active()
+                self._understanding_needs_reset = True
+                submitted = time.monotonic()
+                context = await self.understanding.understand(clip.prompt, clip.paths)
+                check_active()
+                if not isinstance(context, TaskContext):
+                    raise ValueError("Invalid task understanding result")
+            now = time.monotonic()
+            initial.context = context
+            initial.elapsed_ms = round((now - started) * 1000, 1)
+            initial.state = "restoring"
+            await self._emit(
+                "understanding.updated",
+                epoch=epoch,
+                late=False,
+                samples=clip.samples,
+                request_ms=round((now - submitted) * 1000, 1),
+                elapsed_ms=initial.elapsed_ms,
+                context=context.to_dict(),
+            )
+            check_active()
+            if self._fast_needs_reset:
+                await self._reset_controller()
+            self._sync_hud(phase="第二遍 · 恢复起点", phase_color="blue", current_action="恢复初始布局")
+            second = await change_pass("execute")
+            restart = float(second["sim_time_s"])
+            if not math.isfinite(restart) or restart < start + duration - 0.01:
+                raise ValueError("Replay restarted before a complete pass")
+            self._execution_start_wall = time.perf_counter()
+            initial.execution_sim_t = self._goal_start_sim_t = restart
+            initial.state = "ready"
+            initial.wait_ms = round((time.monotonic() - started) * 1000, 1)
+            await self._emit(
+                "understanding.pass_started",
+                epoch=epoch,
+                pass_number=2,
+                sim_time_s=initial.execution_sim_t,
+                duration_s=duration,
+            )
+            await self._emit("understanding.released", epoch=epoch, wait_ms=initial.wait_ms, reason="ready")
+            self._sync_hud(phase="第二遍 · 开始执行", phase_color="purple", current_action="读取新画面")
+        except Exception as exc:
+            check_active()
+            # Never execute from the end of pass one, or after a failed analysis.
+            self.sim.preempt_motion(reason="replay_failed")
+            self._state = "idle"
+            initial.failure = f"replay_{initial.state}_failed"
+            initial.state = "error"
+            self._sync_hud(phase="任务理解失败", phase_color="orange", current_action="已停止，请检查并复位")
+            await self._emit(
+                "understanding.error", epoch=epoch, error=type(exc).__name__, stage=initial.failure
+            )
+            await self._emit(
+                "goal.finished", epoch=epoch, goal=goal, status="error", error=initial.failure, steps=0
+            )
+
+    async def _understand(
+        self, goal: str, memory: PlanningMemory, initial: UnderstandingState, started: float
+    ) -> None:
+        """Publish at most one assessment, even when it finishes after fast control starts."""
+        assert self.understanding is not None
+        epoch = memory.epoch
+        try:
+            async with self._understanding_lock:
+                if self._understanding_needs_reset:
+                    await self.understanding.reset_thread()
+                if not self._can_plan(memory):
+                    return
+                clip = await sample_clip(
+                    self.sim,
+                    self.history,
+                    self._format_observation,
+                    goal=goal,
+                    epoch=epoch,
+                    window_s=self.cfg.understanding_window_s,
+                )
+                if not self._can_plan(memory) or initial.state != "observing":
+                    return
+                initial.state = "analyzing"
+                initial.samples_collected = len(clip.samples)
+                captured = clip.captured_at
+                initial.captured_at = captured
+                self._understanding_needs_reset = True
+                submitted = time.monotonic()
+                bounded = self.cfg.understanding_timeout_s is not None
+                context = await asyncio.wait_for(
+                    self.understanding.understand(clip.prompt, clip.paths),
+                    timeout=max(0, captured + CONTEXT_MAX_AGE_S - submitted) if bounded else None,
+                )
+                if not self._can_plan(memory):
+                    return
+                now = time.monotonic()
+                initial.elapsed_ms = round((now - started) * 1000, 1)
+                if bounded and now - captured >= CONTEXT_MAX_AGE_S:
+                    initial.state = "expired"
+                    await self._emit("understanding.expired", epoch=epoch)
+                    return
+                if not isinstance(context, TaskContext):
+                    raise ValueError("Invalid task understanding result")
+                initial.context = context
+                late = initial.wait_ms is not None
+                initial.state = "late" if late else "ready"
+                await self._emit(
+                    "understanding.updated",
+                    epoch=epoch,
+                    late=late,
+                    samples=clip.samples,
+                    request_ms=round((now - submitted) * 1000, 1),
+                    elapsed_ms=initial.elapsed_ms,
+                    context=context.to_dict(),
+                )
+        except Exception as exc:
+            if self._can_plan(memory):
+                initial.elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+                initial.state = "expired" if isinstance(exc, asyncio.TimeoutError) else "error"
+                await self._emit(f"understanding.{initial.state}", epoch=epoch, error=type(exc).__name__)
+
+    async def _initial_guidance(self, consumer: Literal["fast", "planner"], turn: int) -> str:
+        initial = self._initial
+        text = initial.consume(consumer, control_mode=self.cfg.control_mode)
+        if text:
+            await self._emit(
+                "understanding.used",
+                epoch=initial.epoch,
+                consumer=consumer,
+                turn=turn,
+                previous_pass=initial.replay,
+                motion_fresh=initial.motion_fresh,
+            )
+        return text
+
+    def _can_plan(self, memory: PlanningMemory) -> bool:
+        return (
+            memory is self._planning
+            and memory.epoch == self._goal_epoch
+            and self._state == "running"
+            and not self._cancel_event.is_set()
+        )
+
+    async def _plan_loop(self, goal: str, memory: PlanningMemory) -> None:
+        """Sample independently even while a long primitive or a fast stream is in flight."""
+        assert self.planner is not None
+        async with self._planner_lock:
+            reset = self._planner_needs_reset
+            request_id = 0
+            last_seq = None
+            next_request = 0.0
+            while self._can_plan(memory):
+                if next_request > time.monotonic():
+                    await asyncio.sleep(next_request - time.monotonic())
+                    if not self._can_plan(memory):
+                        return
+                request_id += 1
+                common = {"epoch": memory.epoch, "request_id": request_id}
+                next_request = time.monotonic() + self.cfg.planner_interval_s
+                try:
+                    if reset:
+                        await self.planner.reset_thread()
+                        reset = False
+                    self._planner_needs_reset = True
+                    frame, paths = await self._capture_and_archive(f"e{memory.epoch}_plan{request_id}")
+                    if not self._can_plan(memory):
+                        return
+                    if frame is None or frame.seq == last_seq:
+                        continue
+                    last_seq = frame.seq
+                    started = time.monotonic()
+                    next_request = started + self.cfg.planner_interval_s
+                    captured = started - max(0.0, time.time() - frame.wall_ts)
+                    if started - captured >= memory.max_age_s:
+                        await self._emit("planner.expired", **common, seq=frame.seq)
+                        continue
+                    observation = self._execution_observation(frame)
+                    guidance = await self._initial_guidance("planner", request_id)
+                    if guidance:
+                        observation += "\n" + guidance
+                    source = None
+                    if self.cfg.control_mode == "delta":
+                        source = ToolState.from_pose(self._observation_proprio(frame))
+                        observation += "\n" + DELTA_PLANNER_HINT
+                    prompt = memory.prompt(goal, observation)
+                    memory.in_flight = True
+                    await self._emit("planner.started", **common, seq=frame.seq)
+                    try:
+                        plan = await asyncio.wait_for(
+                            self.planner.plan(prompt, paths), memory.max_age_s - (time.monotonic() - captured)
+                        )
+                    except asyncio.TimeoutError:
+                        if time.monotonic() - captured < memory.max_age_s:
+                            raise
+                        await self._emit("planner.expired", **common, seq=frame.seq)
+                        continue
+                    if not self._can_plan(memory):
+                        return
+                    now = time.monotonic()
+                    if now - captured >= memory.max_age_s:
+                        await self._emit("planner.expired", **common, seq=frame.seq)
+                        continue
+                    memory.in_flight = False
+                    memory.latest = PlanUpdate(plan, captured, request_id, source)
+                    data = dict(
+                        **common, seq=frame.seq, elapsed_ms=round((now - started) * 1000, 1), **plan.to_dict()
+                    )
+                    if plan.emergency_stop:
+                        # No await between validation, invalidating queued actions and preempting motion.
+                        self._cancel_event.set()
+                        self._state = "stopping"
+                        self.sim.preempt_motion(reason="planner_stopped")
+                        assert self._active_task is not None
+                        self._active_task.cancel()
+                        await asyncio.gather(
+                            self.llm.interrupt_active_turn(),
+                            self._emit("planner.stopped", **data),
+                            return_exceptions=True,
+                        )
+                        return
+                    memory.updates += 1
+                    await self._emit("planner.updated", **data)
+                except Exception as exc:
+                    if not self._can_plan(memory):
+                        return
+                    memory.errors += 1
+                    await self._emit("planner.error", **common, error=type(exc).__name__)
+                finally:
+                    memory.in_flight = False
+
+    async def _with_advice(self, feedback: str, step: int, *, tool: ToolState | None = None) -> str:
+        memory = self._planning
+        guidance = await self._initial_guidance("fast", step)
+        if guidance:
+            feedback = "\n".join(filter(None, (feedback, guidance)))
+        advice = memory.delta_advice(tool) if tool is not None else memory.advice
+        if not advice or memory.latest is None:
+            return feedback
+        age = memory.latest.age_s
+        await self._emit(
+            "planner.used",
+            epoch=memory.epoch,
+            request_id=memory.latest.request_id,
+            step=step,
+            age_s=round(age, 3),
+        )
+        return (
+            f"{feedback}\nVisual advice from {age:.1f}s ago (optional, prefer current evidence): {advice}"
+        ).strip()
+
     # ------------------------------------------------------------------ Internal execution helpers
+    def _validate_execution_frame(self, bundle: RuaFrameBundle | None) -> None:
+        """Keep images from the observation pass out of both action loops after a rewind."""
+        restarted = self._initial.execution_sim_t
+        if restarted is not None and (
+            bundle is None
+            or not math.isfinite(bundle.sim_time_s)
+            or bundle.sim_time_s <= restarted
+            or not bundle.d435_jpeg
+            or not bundle.wrist_jpeg
+        ):
+            raise ValueError("No fresh execution-pass images")
+
     async def _capture_and_archive(self, label: str) -> tuple[RuaFrameBundle | None, list[str]]:
         bundle = await asyncio.to_thread(self.sim.request_fresh_frames, 0.8)
         if bundle is None:
             bundle = self.sim.get_latest_frames()
+        self._validate_execution_frame(bundle)
         if bundle is None:
             return None, []
         saved = self.history.save_frame_bundle(bundle, label=label)
-        paths = [p for p in (saved.d435_path, saved.wrist_path) if p]
+        paths = saved.image_paths
         return saved, paths
 
     def _observation_proprio(self, bundle: RuaFrameBundle | None) -> dict[str, Any]:
@@ -646,8 +1298,15 @@ class RuaRuntime:
             return bundle.proprio
         return self.sim.get_proprioception()
 
-    def _format_proprio_block(self, bundle: RuaFrameBundle | None) -> str:
-        """Format ONLY real-world deployable 6-DoF proprioception (zero cube coordinates)."""
+    def _execution_observation(self, bundle: RuaFrameBundle | None) -> str:
+        """Only execution views include a third image. Opening clips retain their RGB order."""
+        observation = self._format_observation(bundle)
+        if bundle is not None and bundle.spatial is not None:
+            observation += "\n" + bundle.spatial.view_description
+        return observation
+
+    def _format_observation(self, bundle: RuaFrameBundle | None) -> str:
+        """Expose the camera timestamp and measured state, without object or benchmark fields."""
         p = self._observation_proprio(bundle)
         eef = p.get("eef_pose", {})
         pos = eef.get("position", [0.45, 0.00, 0.25])
@@ -657,18 +1316,17 @@ class RuaRuntime:
         timing = p.get("timing", {})
         gap_mm = grip.get("gap_mm", 85.0)
         grip_cmd = grip.get("command", -1.0)
-        # "grasp" closes to ~40 mm in free space. Gap alone cannot confirm a grasp.
-        if gap_mm >= 60.0:
-            grip_hint = "OPEN"
-        elif gap_mm < 42.0:
-            grip_hint = "LIKELY EMPTY — verify in Wrist Cam"
-        else:
-            grip_hint = "POSSIBLE CONTACT — verify the cube in Wrist Cam"
+        frame = f"RGB pair #{bundle.seq} captured at {bundle.ts_str}" if bundle else "No images available"
+        restart = self._initial.execution_sim_t
+        if restart is not None and bundle is not None:
+            frame += (
+                f" | elapsed since pass two started: {bundle.sim_time_s - restart:.2f} simulation seconds"
+            )
         return (
-            f"Robot 6-DoF Proprioception (real-world sensors only; NO oracle cube poses):\n"
+            f"{frame}\n"
             f"- EEF 6D Pose: pos=({pos[0]:.4f}, {pos[1]:.4f}, {pos[2]:.4f}) m, "
             f"rpy_deg=(roll={rpy[0]:+.1f}, pitch={rpy[1]:+.1f}, yaw={rpy[2]:+.1f})\n"
-            f"- Robotiq Gripper: gap={gap_mm:.1f} mm (cmd={grip_cmd:.2f}) -> {grip_hint}\n"
+            f"- Robotiq Gripper: gap={gap_mm:.1f} mm (cmd={grip_cmd:.2f})\n"
             f"- Real-time clock: sim_t={timing.get('sim_time_s', 0.0):.2f}s "
             f"(rtf={timing.get('realtime_factor', 1.0):.2f}x)"
         )
@@ -926,7 +1584,7 @@ class RuaRuntime:
                 detail=dict(res),
             )
         except asyncio.CancelledError:
-            self.sim.preempt_motion(reason="task_cancelled")
+            self._preempt_cancelled_goal(epoch)
             raise
         except Exception as exc:
             return RuaActionResult(
@@ -957,20 +1615,35 @@ class RuaRuntime:
             if res.preempted or not res.ok:
                 return
 
+    async def _invalid_action(self, *, epoch: int, step: int, attempts: int, executed: str = "") -> bool:
+        """Record a rejected response and stop motion when the retry budget is exhausted."""
+        limit = self.cfg.max_consecutive_invalid_actions
+        exhausted = attempts >= limit
+        if exhausted and epoch == self._goal_epoch:
+            self.sim.preempt_motion(reason="invalid_action")
+        self._record_vlm_update(
+            kind="fast",
+            sim_t=self._sim_time_s(),
+            latency_ms=self.llm.last_ttft_ms,
+            actions_text=f"{executed} | invalid_action" if executed else "invalid_action",
+        )
+        await self._emit("action.invalid", epoch=epoch, step=step, attempts=attempts, limit=limit)
+        return exhausted
+
     # ------------------------------------------------------------------ Core Dual-Mode Goal Loop
     async def _run_goal(
         self,
         goal: str,
         *,
         epoch: int,
-        source: str,
-        preempted_from: str | None = None,
+        preempted: bool,
     ) -> dict[str, Any]:
         step = 0
         burst_steps = 0
         active_plan = ""
         prev_action_summary = ""
         burst_results: list[RuaActionResult] = []
+        invalid_attempts = 0
         final_status = "max_steps"
 
         try:
@@ -979,58 +1652,21 @@ class RuaRuntime:
                     final_status = "preempted"
                     break
                 step += 1
-                burst_steps += 1
 
                 frame_bundle, image_paths = await self._capture_and_archive(f"e{epoch}_s{step}_fast")
                 self._update_realtime_metrics(goal)
-                proprio_block = self._format_proprio_block(frame_bundle)
-
-                interrupt_block = ""
-                if step == 1 and (preempted_from or self._last_interrupt_summary):
-                    interrupt_block = (
-                        f"PREEMPTION NOTICE: The user JUST switched commands mid-execution!\n"
-                        f"- Superseded previous goal (STOP working on it): {preempted_from or 'previous task'}\n"
-                        f"- Last state before switch: {self._last_interrupt_summary or 'arm halted cleanly in place'}\n"
-                        "Inspect Image 2 (Wrist Cam) and gripper_gap_mm first: if holding a different cube, "
-                        "set it gently onto a clear empty tabletop spot before picking the new target cube.\n"
-                    )
-                    self._last_interrupt_summary = ""
-
-                plan_block = f"Planner next_action_plan: {active_plan}\n" if active_plan else ""
-                prev_block = f"Previous step actions: {prev_action_summary}\n" if prev_action_summary else ""
-                if self.cfg.scene == "conveyor":
-                    frame_note = (
-                        f"Attached Images (seq={frame_bundle.seq} @ {frame_bundle.ts_str}): "
-                        "Image 1 = Front D435 (640x480 with 80px ruler; GREEN crosshair = TCP projection on z=0.081m belt cube-top when open, z=0.045m when holding), "
-                        "Image 2 = Wrist Cam (CYAN crosshair = same reference point).\n"
-                        if frame_bundle is not None
-                        else ""
-                    )
-                else:
-                    frame_note = (
-                        f"Attached Images (seq={frame_bundle.seq} @ {frame_bundle.ts_str}): "
-                        "Image 1 = Front D435 (640x480 with 80px pixel ruler), "
-                        "Image 2 = Wrist Cam (cyan marks the TCP projection on the z=0.045m plane).\n"
-                        if frame_bundle is not None
-                        else ""
-                    )
-
-                fast_prompt = (
-                    f"[MODE: FAST_ACTION]\n"
-                    f"Timestamp: {format_ts()}\n"
-                    f"ACTIVE USER GOAL ({source}): {goal}\n"
-                    f"Step: {step}/{self.cfg.max_steps_per_goal} "
-                    f"(fast {burst_steps}/{self.cfg.fast_burst_max_steps})\n"
-                    f"{interrupt_block}"
-                    f"{frame_note}"
-                    f"{proprio_block}\n"
-                    f"{prev_block}"
-                    f"{plan_block}"
-                    "Stream 1 to 4 coherent plain-text robot commands for the next phase "
-                    '(or `done "..."` only if visually confirmed complete). No prose or markdown.'
+                fast_prompt = fast_action_prompt(
+                    goal=goal,
+                    observation=self._execution_observation(frame_bundle),
+                    step=step,
+                    max_steps=self.cfg.max_steps_per_goal,
+                    preempted=preempted and step == 1,
+                    recent_actions=prev_action_summary,
+                    feedback=await self._with_advice(active_plan, step),
+                    invalid_attempts=invalid_attempts,
                 )
 
-                parser = RuaLineParser()
+                parser = RuaLineParser(stop_on_error=True)
                 raw_chunks: list[str] = []
                 streamed_cmds: list[RuaCommand] = []
                 step_results: list[RuaActionResult] = []
@@ -1059,25 +1695,19 @@ class RuaRuntime:
                         for cmd in parser.flush():
                             streamed_cmds.append(cmd)
                             cmd_queue.put_nowait(cmd)
-                        non_say = [c.raw for c in streamed_cmds if c.verb != "say"]
-                        summary_cmds = " ; ".join(non_say or [c.raw for c in streamed_cmds]) or "noop"
-                        self._record_vlm_update(
-                            kind="fast",
-                            sim_t=self._sim_time_s(),
-                            latency_ms=self.llm.last_ttft_ms,
-                            actions_text=summary_cmds,
-                        )
+                        if streamed_cmds and not parser.invalid:
+                            non_say = [c.raw for c in streamed_cmds if c.verb != "say"]
+                            self._record_vlm_update(
+                                kind="fast",
+                                sim_t=self._sim_time_s(),
+                                latency_ms=self.llm.last_ttft_ms,
+                                actions_text=" ; ".join(non_say or [c.raw for c in streamed_cmds]),
+                            )
                     cmd_queue.put_nowait(None)
                     await worker
                 except asyncio.CancelledError:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
-                    executed = [r.command.raw for r in step_results if r.command.verb != "noop"]
-                    self._last_interrupt_summary = (
-                        f"Executed before preemption: {'; '.join(executed)}"
-                        if executed
-                        else "Preempted while model was planning"
-                    )
                     self.history.log_actions(
                         epoch=epoch,
                         step=step,
@@ -1105,12 +1735,6 @@ class RuaRuntime:
                     or epoch != self._goal_epoch
                     or any(r.preempted for r in step_results)
                 ):
-                    executed = [r.command.raw for r in step_results if r.command.verb != "noop"]
-                    self._last_interrupt_summary = (
-                        f"Executed before preemption: {'; '.join(executed)}"
-                        if executed
-                        else "Preempted before action execution"
-                    )
                     final_status = "preempted"
                     break
 
@@ -1139,14 +1763,31 @@ class RuaRuntime:
                     except asyncio.TimeoutError:
                         pass
 
-                prev_action_summary = "; ".join(
-                    f"{r.command.raw} -> {'OK' if r.ok else 'ERR:' + (r.error or '?')}" for r in step_results
-                )
+                if step_results:
+                    # Complete lines before a malformed suffix may have already moved the arm.
+                    prev_action_summary = "; ".join(
+                        f"{r.command.raw} -> {'OK' if r.ok else 'ERR:' + (r.error or '?')}"
+                        for r in step_results
+                    )
+                if parser.invalid or not step_results:
+                    invalid_attempts += 1
+                    if await self._invalid_action(
+                        epoch=epoch,
+                        step=step,
+                        attempts=invalid_attempts,
+                        executed=prev_action_summary if step_results else "",
+                    ):
+                        final_status = "invalid_action"
+                        break
+                    continue
+
+                invalid_attempts = 0
+                burst_steps += 1
                 fast_done = any(r.command.verb == "done" for r in step_results)
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
                 had_err = any(not r.ok for r in step_results)
                 hit_burst_cap = burst_steps >= self.cfg.fast_burst_max_steps
-                no_action = not step_results or all(r.command.verb in ("noop", "say") for r in step_results)
+                no_action = all(r.command.verb in ("noop", "say") for r in step_results)
 
                 should_reflect = (
                     fast_done
@@ -1172,7 +1813,6 @@ class RuaRuntime:
                 )
                 await self._emit("reflect.started", epoch=epoch, step=step)
                 ref_bundle, ref_images = await self._capture_and_archive(f"e{epoch}_s{step}_reflect")
-                ref_proprio = self._format_proprio_block(ref_bundle)
                 exec_lines = (
                     "\n".join(
                         f"- {r.command.raw} -> {'OK' if r.ok else 'ERR: ' + str(r.error)}"
@@ -1180,28 +1820,11 @@ class RuaRuntime:
                     )
                     or "- (no actions executed)"
                 )
-                verify_criteria = (
-                    "Visually verify from Image 1 and Image 2 whether the CURRENT ACTIVE GOAL is truly "
-                    "completed (requested cube resting stably inside the green-bordered front Drop Zone, "
-                    "no cube still held, gripper open & retreated above z>=0.14m). "
-                    if self.cfg.scene == "conveyor"
-                    else (
-                        "Visually verify from Image 1 and Image 2 whether the CURRENT ACTIVE GOAL is truly "
-                        "completed (correct cube stacked stably, no wrong cube held, gripper open & retreated). "
-                    )
-                )
-                ref_prompt = (
-                    f"[MODE: LOW_THINK_REFLECT]\n"
-                    f"Timestamp: {format_ts()}\n"
-                    f"CURRENT ACTIVE GOAL: {goal}\n"
-                    f"Completed fast step: {step}\n"
-                    f"Actions executed in this burst:\n{exec_lines}\n"
-                    f"Attached Images (seq={ref_bundle.seq if ref_bundle else 0}): "
-                    "Image 1 = Front D435 (640x480 with 80px pixel ruler), "
-                    "Image 2 = Wrist Cam (640x480).\n"
-                    f"{ref_proprio}\n"
-                    f"{verify_criteria}"
-                    "Return strict JSON: {task_completed, should_continue, next_action_plan, reason}."
+                ref_prompt = reflection_prompt(
+                    goal=goal,
+                    observation=self._execution_observation(ref_bundle),
+                    step=step,
+                    recent_actions=exec_lines,
                 )
                 reflection = await self.llm.reflect_low_thinking(ref_prompt, ref_images)
                 self._last_reflection = reflection
@@ -1272,13 +1895,26 @@ class RuaRuntime:
             return {"epoch": epoch, "goal": goal, "status": "error", "error": str(exc), "steps": step}
 
     # ------------------------------------------------------------------ Async Receding-Horizon Delta Loop
+    def _delta_observation(self, bundle: RuaFrameBundle | None, tool: ToolState) -> str:
+        text = self._execution_observation(bundle)
+        project = getattr(self.sim, "project_front", None)
+        if bundle is not None and callable(project) and len(tool.xyz) == 3:
+            # Project the tool column, never a scene object. Height samples
+            # illustrate parallax independently of the task or support.
+            x, y, _ = tool.xyz
+            references = []
+            for z in (0.0, 0.05, 0.10):
+                u, v = project((x, y, z))
+                references.append(f"z={z:.2f}:({u:.0f},{v:.0f})")
+            text += "\nFront (U,V) of current tool XY at heights in m: " + " ".join(references)
+        return text
+
     async def _run_goal_delta(
         self,
         goal: str,
         *,
         epoch: int,
-        source: str,
-        preempted_from: str | None = None,
+        preempted: bool,
     ) -> dict[str, Any]:
         """~1.5 Hz asynchronous receding-horizon ``move_delta`` visual-servoing loop.
 
@@ -1292,7 +1928,11 @@ class RuaRuntime:
         prev_cmd_str = ""
         recent_cmds: list[str] = []
         active_move_fut: Any = None
+        servo = DeltaServo(self.cfg.delta_max_step_m)
+        limited = False
+        last_grip: GripRecord | None = None
         last_frame_seq = -1
+        invalid_attempts = 0
         final_status = "max_steps"
 
         try:
@@ -1304,135 +1944,148 @@ class RuaRuntime:
                 step += 1
 
                 # Grab latest rendered frame bundle without blocking the physical motion.
+                moving_at_capture = active_move_fut is not None and not active_move_fut.done()
                 bundle = self.sim.get_latest_frames()
-                if step == 1 or bundle is None or bundle.seq == last_frame_seq:
+                if limited and not moving_at_capture:
+                    # A completed motion future can precede publication of its
+                    # last JPEG. Never commit a grip based on the older cache.
+                    earliest = time.time()
+                    bundle = await asyncio.to_thread(self.sim.request_fresh_frames, 0.8)
+                    if (
+                        bundle is None
+                        or bundle.seq <= last_frame_seq
+                        or not math.isfinite(bundle.wall_ts)
+                        or bundle.wall_ts < earliest
+                        or not bundle.d435_jpeg
+                        or not bundle.wrist_jpeg
+                    ):
+                        await self._emit("error", epoch=epoch, message="No fresh view after limited move")
+                        final_status = "action_failed"
+                        break
+                    limited = False
+                elif step == 1 or bundle is None or bundle.seq == last_frame_seq:
                     bundle = await asyncio.to_thread(self.sim.request_fresh_frames, 0.25) or bundle
+                self._validate_execution_frame(bundle)
                 if bundle is not None:
                     last_frame_seq = bundle.seq
                     saved = self.history.save_frame_bundle(bundle, label=f"e{epoch}_d{step}")
-                    image_paths = [p for p in (saved.d435_path, saved.wrist_path) if p]
+                    image_paths = saved.image_paths
                 else:
                     image_paths = []
 
                 obs_proprio = self._observation_proprio(bundle)
+                tool = ToolState.from_pose(obs_proprio)
                 self._update_realtime_metrics(goal)
                 obs_tcp = list(obs_proprio.get("eef_pose", {}).get("position", [0.45, 0.00, 0.25]))
                 obs_gap = float(obs_proprio.get("gripper", {}).get("gap_mm", 85.0))
-                proprio_block = self._format_proprio_block(bundle)
-
-                interrupt_block = ""
-                if step == 1 and (preempted_from or self._last_interrupt_summary):
-                    interrupt_block = (
-                        f"PREEMPTION NOTICE: User JUST switched goal from `{preempted_from}` to `{goal}`!\n"
-                        "Immediately steer with `move_delta` toward the NEW target cube "
-                        "(or safely drop held wrong cube first if visible in Wrist Cam).\n"
-                    )
-                    self._last_interrupt_summary = ""
-
-                plan_block = f"Reflector advice: {active_plan}\n" if active_plan else ""
-                prev_block = (
-                    f"Recent commands (oldest->newest): {' -> '.join(recent_cmds[-6:])}\n"
-                    if recent_cmds
+                stalled = servo.blocked or servo.stalled(self._sim_time_s(), obs_tcp)
+                caution = (
+                    f"No progress along {stalled} after repeated moves. Do not push further. "
+                    "Check contact, clearance and alignment. Lift clear if obstructed."
+                    if stalled
                     else ""
                 )
-                if self.cfg.scene == "conveyor":
-                    delta_prompt = (
-                        f"[MODE: FAST_ACTION]\n"
-                        f"Timestamp: {format_ts()} | Delta tick {step}/{max_steps}\n"
-                        f"ACTIVE GOAL ({source}): {goal}\n"
-                        f"{interrupt_block}"
-                        "Image 1 = Front D435 (GREEN crosshair = TCP shadow on z=0.081m belt cube-top when open, "
-                        "or z=0.045m drop-zone plane when holding). "
-                        "Image 2 = Wrist Cam (CYAN crosshair = same reference point).\n"
-                        f"{proprio_block}\n"
-                        f"{prev_block}"
-                        f"{plan_block}"
-                        "FIRST check Image 1: if the target cube is ALREADY inside the green-bordered front Drop Zone "
-                        'with gripper open (gap>60mm) and z>=0.145m, emit `done "..."` immediately! '
-                        "Otherwise output EXACTLY ONE 6-DoF line: "
-                        "`move_delta DX DY DZ DROLL DPITCH DYAW` (metres & degrees, max +-0.12m / +-20deg; "
-                        "remember to lead the moving cube slightly along +Y while descending to z=0.069m!), "
-                        "`grip grasp`, or `grip open`."
-                    )
-                else:
-                    delta_prompt = (
-                        f"[MODE: FAST_ACTION]\n"
-                        f"Timestamp: {format_ts()} | Delta tick {step}/{max_steps}\n"
-                        f"ACTIVE GOAL ({source}): {goal}\n"
-                        f"{interrupt_block}"
-                        f"Image 1 = Front D435 (GREEN crosshair = your TCP shadow at z=0.045m). "
-                        f"Image 2 = Wrist Cam (CYAN crosshair = same TCP shadow at z=0.045m).\n"
-                        f"{proprio_block}\n"
-                        f"{prev_block}"
-                        f"{plan_block}"
-                        "FIRST check Image 1: if the goal cube is ALREADY stacked on the base cube with "
-                        'gripper open (gap>60mm) and z>=0.145m, emit `done "..."` immediately! '
-                        "Otherwise output EXACTLY ONE 6-DoF line: "
-                        "`move_delta DX DY DZ DROLL DPITCH DYAW` (metres & degrees, max +-0.12m / +-20deg), "
-                        "`grip grasp`, or `grip open`."
-                    )
+                grip_history = last_grip.feedback(obs_tcp[2]) if last_grip else ""
+                # The next JPEG can still predate the last successful gripper command.
+                closed = tool.grip > 0 or (last_grip is not None and last_grip.closed)
+                reference = servo.reference_feedback(step, obs_tcp[2], closed=closed)
+                feedback = "\n".join(filter(None, (active_plan, grip_history, reference, caution)))
+                unproject = getattr(self.sim, "unproject_front", None)
+                if (
+                    not callable(unproject)
+                    or bundle is None
+                    or not bundle.d435_jpeg
+                    or bundle.proprio is None
+                    or len(tool.xyz) != 3
+                ):
+                    unproject = None
+                delta_prompt = fast_action_prompt(
+                    goal=goal,
+                    observation=self._delta_observation(bundle, tool),
+                    step=step,
+                    max_steps=max_steps,
+                    preempted=preempted and step == 1,
+                    recent_actions=" -> ".join(recent_cmds[-2:]),
+                    feedback=await self._with_advice(feedback, step, tool=tool),
+                    invalid_attempts=invalid_attempts,
+                    delta_limit_m=self.cfg.delta_max_step_m,
+                    image_delta=unproject is not None,
+                    gripper_closed=closed,
+                    check_placement=last_grip is not None
+                    and (not last_grip.closed or last_grip.lowered(obs_tcp[2])),
+                )
 
-                parser = RuaLineParser()
                 raw_chunks: list[str] = []
-                parsed_cmds: list[RuaCommand] = []
                 async for delta_tok in self.llm.stream_fast_action(delta_prompt, image_paths):
                     if self._cancel_event.is_set() or epoch != self._goal_epoch:
                         break
                     raw_chunks.append(delta_tok)
                     await self._emit("llm.delta", epoch=epoch, step=step, delta=delta_tok)
-                    parsed_cmds.extend(parser.feed(delta_tok))
                 if self._cancel_event.is_set() or epoch != self._goal_epoch:
                     final_status = "preempted"
                     break
-                parsed_cmds.extend(parser.flush())
-
-                cmd = next((c for c in parsed_cmds if c.verb != "say"), None)
-                say_cmd = next((c for c in parsed_cmds if c.verb == "say"), None)
-                if say_cmd is not None:
-                    self._last_say = str(say_cmd.args.get("text", "")).strip()
-                    await self._emit("assistant.say", epoch=epoch, text=self._last_say)
-
-                if cmd is None:
-                    self._record_vlm_update(
-                        kind="fast",
-                        sim_t=self._sim_time_s(),
-                        latency_ms=self.llm.last_ttft_ms,
-                        actions_text="noop",
+                # Validate the complete delta turn before dispatching any part of it.
+                cmd = parse_delta_turn("".join(raw_chunks), obs_tcp, unproject, gripper_closed=closed)
+                if (
+                    cmd is None
+                    or cmd.verb not in ("move_delta", "grip", "done", "home", "wait")
+                    or (cmd.verb == "move_delta" and "gripper" in cmd.args)
+                ):
+                    self.history.log_actions(
+                        epoch=epoch,
+                        step=step,
+                        raw_text="".join(raw_chunks),
+                        results=[],
+                        ttft_ms=self.llm.last_ttft_ms,
                     )
+                    invalid_attempts += 1
+                    if await self._invalid_action(epoch=epoch, step=step, attempts=invalid_attempts):
+                        final_status = "invalid_action"
+                        break
                     continue
 
+                invalid_attempts = 0
+                live_tcp = list(self.sim.get_proprioception().get("eef_pose", {}).get("position", obs_tcp))
+                clock = self._sim_time_s()
+                was_blocked = servo.blocked
+                blocked = servo.check_progress(clock, live_tcp)
+                if blocked and not was_blocked:
+                    # Detect a jam before a no-op can overwrite the stalled motion.
+                    self.sim.preempt_motion(reason="delta_stalled")
+                    active_move_fut = None
+                    await self._emit(
+                        "action.result",
+                        epoch=epoch,
+                        step=step,
+                        verb="move_delta",
+                        raw=prev_cmd_str,
+                        ok=False,
+                        error="delta_stalled",
+                        axis=blocked,
+                    )
+                if blocked and cmd.verb in ("grip", "done"):
+                    active_plan = "Motion stopped. A corrected move_delta must succeed first."
+                    continue
                 # Clamp incremental 6-DoF delta to safe smooth receding-horizon step size.
                 if cmd.verb == "move_delta":
                     self._mark_first_physical_action()
-                    if "gripper" in cmd.args:
-                        active_plan = (
-                            "Send move_delta alone. Use a separate grip command after reaching the pose."
-                        )
-                        continue
-                    lim = self.cfg.delta_max_step_m
-                    dx = max(-lim, min(lim, float(cmd.args.get("dx", 0.0))))
-                    dy = max(-lim, min(lim, float(cmd.args.get("dy", 0.0))))
-                    dz = max(-lim, min(lim, float(cmd.args.get("dz", 0.0))))
+                    requested = [cmd.args[axis] for axis in ("dx", "dy", "dz")]
                     droll = max(-20.0, min(20.0, float(cmd.args.get("droll_deg", 0.0))))
                     dpitch = max(-20.0, min(20.0, float(cmd.args.get("dpitch_deg", 0.0))))
                     dyaw = max(-20.0, min(20.0, float(cmd.args.get("dyaw_deg", 0.0))))
-                    # Symmetric 3D receding-horizon target update: prevent stale obs_tcp
-                    # from yanking any axis (X, Y, or Z) backward after VLM inference latency.
-                    live_tcp = list(
-                        self.sim.get_proprioception().get("eef_pose", {}).get("position", obs_tcp)
-                    )
-
-                    def _receding_axis(obs_v: float, live_v: float, d_v: float) -> float:
-                        if abs(d_v) < 1e-6:
-                            return live_v
-                        obs_t = obs_v + d_v
-                        if d_v > 0.0:
-                            return max(obs_t, live_v)
-                        return min(obs_t, live_v)
-
-                    tx = _receding_axis(obs_tcp[0], live_tcp[0], dx)
-                    ty = _receding_axis(obs_tcp[1], live_tcp[1], dy)
-                    tz = _receding_axis(obs_tcp[2], live_tcp[2], dz)
+                    if blocked and requested["XYZ".index(blocked[1])] * (1 if blocked[0] == "+" else -1) > 0:
+                        active_plan = f"Repeated {blocked} move rejected. Send a corrected move_delta."
+                        continue
+                    motion_step = servo.resolve(obs_tcp, live_tcp, requested)
+                    if blocked and math.hypot(*motion_step.travel) < 0.002:
+                        active_plan = "Motion stopped. Correct the blocked move with a clear translation."
+                        continue
+                    if "image_target" in cmd.args:
+                        servo.note_reference(step, *cmd.args["image_target"])
+                    servo.record(clock, live_tcp, motion_step)
+                    tx, ty, tz = motion_step.target
+                    dx, dy, dz = motion_step.travel
+                    limited = motion_step.limited
                     cmd_txt = (
                         f"move_delta {dx:+.3f} {dy:+.3f} {dz:+.3f} {droll:+.1f} {dpitch:+.1f} {dyaw:+.1f}"
                     )
@@ -1451,6 +2104,9 @@ class RuaRuntime:
                         step=step,
                         raw=cmd_txt,
                         verb="move_delta",
+                        requested_xyz=requested,
+                        image_target=cmd.args.get("image_target"),
+                        limited=limited,
                         args={
                             "dx": round(dx, 4),
                             "dy": round(dy, 4),
@@ -1491,7 +2147,11 @@ class RuaRuntime:
                         results=[RuaActionResult(command=cmd, ok=True, elapsed_ms=0.0)],
                         ttft_ms=self.llm.last_ttft_ms,
                     )
-                    active_plan = ""
+                    active_plan = (
+                        "Previous travel was limited. Reassess the remaining offset from this view."
+                        if limited
+                        else ""
+                    )
                     # Small cadence floor so rapid ticks still let the arm advance smoothly.
                     rem = self.cfg.delta_min_period_s - (time.perf_counter() - tick_t0)
                     if rem > 0:
@@ -1513,14 +2173,10 @@ class RuaRuntime:
                     if not motion.get("ok", True) or motion.get("reached") is False:
                         # Keep blocking grip/done until a replacement motion succeeds.
                         error = motion.get("error") or "motion_not_reached"
-                        if self.cfg.scene == "conveyor" and error == "motion_timeout":
-                            active_plan = (
-                                f"Previous move failed ({error}): gripper likely touched a moving cube edge "
-                                f"or belt. Lift slightly (+Z +0.05m) and lead +Y ahead of the cube before "
-                                f"descending again and emitting {cmd.verb}."
-                            )
-                        else:
-                            active_plan = f"Previous move failed ({error}). Send a corrected move_delta before {cmd.verb}."
+                        active_plan = (
+                            f"Previous move failed ({error}). Reassess the latest observation and "
+                            f"send a corrected move_delta before {cmd.verb}."
+                        )
                         await self._emit(
                             "action.result",
                             epoch=epoch,
@@ -1533,6 +2189,9 @@ class RuaRuntime:
                         )
                         continue
                     active_move_fut = None
+                    if limited and moving_at_capture:
+                        active_plan = "Limited move settled. Recheck alignment before grip or done."
+                        continue
 
                 if cmd.verb == "grip":
                     grip_cmd = float(cmd.args["command"])
@@ -1561,6 +2220,10 @@ class RuaRuntime:
                     if not res.ok:
                         final_status = "action_failed"
                         break
+                    servo = DeltaServo(self.cfg.delta_max_step_m)
+                    if last_grip is None or last_grip.closed != (grip_cmd > 0):
+                        pose = self.sim.get_proprioception().get("eef_pose", {}).get("position", obs_tcp)
+                        last_grip = GripRecord(step, grip_cmd > 0, pose[2])
                     active_plan = ""
                     continue
 
@@ -1584,24 +2247,11 @@ class RuaRuntime:
                     )
                     await self._emit("reflect.started", epoch=epoch, step=step)
                     ref_bundle, ref_images = await self._capture_and_archive(f"e{epoch}_d{step}_reflect")
-                    verify_delta_criteria = (
-                        "Visually verify from Image 1 and Image 2 whether the CURRENT ACTIVE GOAL is truly "
-                        "completed (requested cube resting stably inside the green-bordered front Drop Zone, "
-                        "no cube still held, gripper open & retreated above z>=0.14m). "
-                        if self.cfg.scene == "conveyor"
-                        else (
-                            "Visually verify from Image 1 and Image 2 whether the CURRENT ACTIVE GOAL is truly "
-                            "completed (correct cube stacked stably, no wrong cube held, gripper open & retreated). "
-                        )
-                    )
-                    ref_prompt = (
-                        f"[MODE: LOW_THINK_REFLECT]\n"
-                        f"Timestamp: {format_ts()}\n"
-                        f"CURRENT ACTIVE GOAL: {goal}\n"
-                        f"Recent delta actions: {'; '.join(recent_cmds[-8:])}\n"
-                        f"{self._format_proprio_block(ref_bundle)}\n"
-                        f"{verify_delta_criteria}"
-                        "Return strict JSON: {task_completed, should_continue, next_action_plan, reason}."
+                    ref_prompt = reflection_prompt(
+                        goal=goal,
+                        observation=self._execution_observation(ref_bundle),
+                        step=step,
+                        recent_actions="; ".join(recent_cmds[-8:]),
                     )
                     reflection = await self.llm.reflect_low_thinking(ref_prompt, ref_images)
                     self._last_reflection = reflection
@@ -1628,12 +2278,11 @@ class RuaRuntime:
                     active_plan = reflection.next_action_plan
                     continue
 
-                # Do not let a stray absolute move or pixel macro bypass delta limits.
-                if cmd.verb not in ("home", "wait", "noop"):
-                    active_plan = "Use one move_delta, grip or done command."
-                    continue
                 if cmd.verb == "home":
                     active_move_fut = None
+                    limited = False
+                    servo = DeltaServo(self.cfg.delta_max_step_m)
+                    last_grip = None
                 res = await self._execute_command(cmd, epoch=epoch)
                 await self._emit("action.result", epoch=epoch, step=step, **res.to_dict())
                 if res.preempted:
@@ -1677,11 +2326,6 @@ class RuaRuntime:
                 "benchmark": self.sim.get_benchmark_eval(goal),
             }
         except asyncio.CancelledError:
-            self._last_interrupt_summary = (
-                f"Preempted after delta ticks: {'; '.join(recent_cmds[-3:])}"
-                if recent_cmds
-                else "Preempted while planning"
-            )
             return {"epoch": epoch, "goal": goal, "status": "preempted", "steps": step}
         except Exception as exc:
             if epoch == self._goal_epoch:

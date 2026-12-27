@@ -95,7 +95,7 @@ def wrist_shadow_pixel(
     *,
     plane_z: float = PLANE_Z_PRESETS["top"],
 ) -> tuple[float, float] | None:
-    """Project the TCP's vertical reference on the cube-top plane into the wrist image.
+    """Project the TCP's vertical reference at plane_z into the wrist image.
 
     The live camera pose maps ROS optical axes (+X right, +Y down, +Z forward)
     to the world frame. An uninitialized or out-of-view reference has no marker.
@@ -126,7 +126,7 @@ def annotate_d435_for_vlm(
     step_px: int = 80,
 ) -> np.ndarray:
     """Overlay subtle calibrated pixel coordinate ruler ticks, optional robot TCP
-    projection onto z=0.045m (pure proprioception + hand-eye calib), and optional
+    projection (proprioception and camera calibration), and optional
     last-target crosshair on a copy of the Front D435 RGB frame.
     """
     out = np.ascontiguousarray(rgb_uint8, dtype=np.uint8).copy()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -37,9 +38,32 @@ class RuaHistoryStore:
         wrist_file = self.frames_dir / f"seq_{bundle.seq:05d}_{safe_label}_wrist.jpg"
         d435_file.write_bytes(bundle.d435_vlm_jpeg or bundle.d435_jpeg)
         wrist_file.write_bytes(bundle.wrist_vlm_jpeg or bundle.wrist_jpeg)
-        bundle.d435_path = str(d435_file)
-        bundle.wrist_path = str(wrist_file)
-        return bundle
+        spatial_path = None
+        if bundle.spatial is not None:
+            spatial = bundle.spatial
+            prefix = f"seq_{bundle.seq:05d}_{safe_label}"
+            view = self.frames_dir / f"{prefix}_{spatial.mode}.jpg"
+            view.write_bytes(spatial.view_jpeg)
+            spatial_path = str(view)
+            # Store the metric source once per observed sequence for offline reprojection.
+            raw = self.frames_dir / f"seq_{bundle.seq:05d}_depth_mm.png"
+            if not raw.exists():
+                raw.write_bytes(spatial.depth_png())
+                raw.with_suffix(".json").write_text(
+                    json.dumps(
+                        dict(
+                            spatial.metadata(),
+                            seq=bundle.seq,
+                            sim_time_s=bundle.sim_time_s,
+                            wall_ts=bundle.wall_ts,
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+        # The same cached observation can be used by both controllers.
+        return replace(
+            bundle, d435_path=str(d435_file), wrist_path=str(wrist_file), spatial_path=spatial_path
+        )
 
     def log_goal(self, goal: str, *, epoch: int, source: str, preempted_goal: str | None = None) -> None:
         if preempted_goal:

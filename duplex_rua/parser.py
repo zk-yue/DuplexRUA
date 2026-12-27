@@ -193,13 +193,6 @@ def parse_rua_action_line(raw_line: str) -> RuaCommand | None:
             return RuaCommand(verb="move", args=args, raw=cleaned)
 
         if verb == "move_delta":
-            dx = _finite_float(kv.get("dx") or (pos[0] if len(pos) > 0 else "0"))
-            dy = _finite_float(kv.get("dy") or (pos[1] if len(pos) > 1 else "0"))
-            dz = _finite_float(kv.get("dz") or (pos[2] if len(pos) > 2 else "0"))
-            dx = min(max(dx, -0.25), 0.25)
-            dy = min(max(dy, -0.25), 0.25)
-            dz = min(max(dz, -0.25), 0.25)
-            args = {"dx": round(dx, 5), "dy": round(dy, 5), "dz": round(dz, 5)}
             dr_raw = (
                 kv.get("droll") or kv.get("droll_deg") or kv.get("dr") or (pos[3] if len(pos) > 3 else None)
             )
@@ -209,6 +202,18 @@ def parse_rua_action_line(raw_line: str) -> RuaCommand | None:
             dy_raw = (
                 kv.get("dyaw") or kv.get("dyaw_deg") or kv.get("dyaw_d") or (pos[5] if len(pos) > 5 else None)
             )
+            # A bare verb or unknown key must not silently become a zero-motion command.
+            if not pos and not any((kv.get("dx"), kv.get("dy"), kv.get("dz"), dr_raw, dp_raw, dy_raw)):
+                return None
+            if len(pos) > 6:
+                return None
+            dx = _finite_float(kv.get("dx") or (pos[0] if len(pos) > 0 else "0"))
+            dy = _finite_float(kv.get("dy") or (pos[1] if len(pos) > 1 else "0"))
+            dz = _finite_float(kv.get("dz") or (pos[2] if len(pos) > 2 else "0"))
+            dx = min(max(dx, -0.25), 0.25)
+            dy = min(max(dy, -0.25), 0.25)
+            dz = min(max(dz, -0.25), 0.25)
+            args = {"dx": round(dx, 5), "dy": round(dy, 5), "dz": round(dz, 5)}
             if dr_raw is not None:
                 args["droll_deg"] = round(min(max(_finite_float(dr_raw), -25.0), 25.0), 2)
             if dp_raw is not None:
@@ -224,28 +229,31 @@ def parse_rua_action_line(raw_line: str) -> RuaCommand | None:
 
 
 class RuaLineParser:
-    """Streaming token buffer that yields complete ``RuaCommand`` objects per newline."""
+    """Yield complete commands. In strict mode the first bad line ends this response's batch."""
 
-    def __init__(self) -> None:
-        self._buf: str = ""
+    def __init__(self, *, stop_on_error: bool = False) -> None:
+        self._buf = ""
+        self._stop_on_error = stop_on_error
+        self.invalid = False
 
     def feed(self, delta: str) -> list[RuaCommand]:
-        if not delta:
+        if not delta or self.invalid:
             return []
         self._buf += delta
         out: list[RuaCommand] = []
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
             cmd = parse_rua_action_line(line)
             if cmd is not None:
                 out.append(cmd)
+            elif self._stop_on_error:
+                # Never recover apparent commands from inside a plan or malformed JSON.
+                self.invalid = True
+                self._buf = ""
+                break
         return out
 
     def flush(self) -> list[RuaCommand]:
-        if not self._buf.strip():
-            self._buf = ""
-            return []
-        tail = self._buf
-        self._buf = ""
-        cmd = parse_rua_action_line(tail)
-        return [cmd] if cmd is not None else []
+        return self.feed("\n") if self._buf else []

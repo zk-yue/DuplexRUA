@@ -5,25 +5,43 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any, Protocol
 
-from .types import RuaFrameBundle, RuaReflection
+from .types import RuaFrameBundle, RuaPlan, RuaReflection, TaskContext
 
 
-class RuaLLM(Protocol):
-    """Stream actions, verify an observation and interrupt an in-flight model turn."""
+class _ModelSession(Protocol):
+    """One cancellable model session, owned by one control loop."""
 
     model: str
-    last_ttft_ms: float | None
 
     async def start(self) -> None: ...
     async def reset_thread(self) -> None: ...
+    async def interrupt_active_turn(self) -> bool: ...
+    async def aclose(self) -> None: ...
+
+
+class RuaUnderstanding(_ModelSession, Protocol):
+    """Summarize a short observation sequence once per goal, in a separate session."""
+
+    async def understand(self, prompt_text: str, image_paths: list[str]) -> TaskContext: ...
+
+
+class RuaPlanner(_ModelSession, Protocol):
+    """Observe a goal independently of the action stream and return visual guidance."""
+
+    async def plan(self, prompt_text: str, image_paths: list[str] | None = None) -> RuaPlan: ...
+
+
+class RuaLLM(_ModelSession, Protocol):
+    """Stream actions, verify an observation and interrupt an in-flight model turn."""
+
+    last_ttft_ms: float | None
+
     def stream_fast_action(
         self, prompt_text: str, image_paths: list[str] | None = None
     ) -> AsyncIterator[str]: ...
     async def reflect_low_thinking(
         self, prompt_text: str, image_paths: list[str] | None = None
     ) -> RuaReflection: ...
-    async def interrupt_active_turn(self) -> bool: ...
-    async def aclose(self) -> None: ...
 
 
 class PreemptibleSim(Protocol):

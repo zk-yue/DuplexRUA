@@ -81,7 +81,11 @@ def test_gitignore_excludes_local_data_and_robot_models(tmp_path):
     (tmp_path / ".gitignore").write_bytes((ROOT / ".gitignore").read_bytes())
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     private_paths = [
+        ".env",
         ".env.local",
+        ".env.production",
+        "private.key",
+        "dist/package.whl",
         "outputs/run.py",
         "isaac/__pycache__/test.pyc",
         "assets/vendor/ur5/ur5.usd",
@@ -97,3 +101,10 @@ def test_gitignore_excludes_local_data_and_robot_models(tmp_path):
         check=True,
     )
     assert result.stdout.splitlines() == private_paths
+
+
+def test_env_example_has_no_api_keys():
+    for line in (ROOT / ".env.example").read_text(encoding="utf-8").splitlines():
+        name, _, value = line.partition("=")
+        if name.strip().endswith("_API_KEY") and value.strip():
+            raise AssertionError("Leave API keys empty in .env.example")

@@ -10,13 +10,40 @@ import asyncio
 import json
 import queue
 import threading
+from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 from .runtime import RuaRuntime
+from .types import RuaFrameBundle
 from .web_ui import RUA_WEB_UI_HTML
+
+_SPATIAL_ROUTES = {
+    "/api/spatial",
+    "/api/spatial/view.jpg",
+    "/api/spatial/depth.png",
+    "/api/spatial/cloud.ply",
+}
+
+
+def _frame_query(query: str, *, allow_sample: bool, camera: bool = False) -> dict[str, int]:
+    """Read a single optional frame ID or pixel pair. 't' is the dashboard's cache buster."""
+    if not query:
+        return {}
+    allowed = {"seq", "t", "u", "v"} if allow_sample else {"seq", "t"}
+    params = {}
+    for key, val in parse_qsl(query, keep_blank_values=True, strict_parsing=not camera, max_num_fields=16):
+        # Older RGB clients can use arbitrary cache busters. Only seq changes the image.
+        if camera and key != "seq":
+            continue
+        if key not in allowed or key in params or not (val.isascii() and val.isdecimal() and len(val) <= 20):
+            raise ValueError
+        params[key] = int(val)
+    if ("u" in params) != ("v" in params):
+        raise ValueError
+    return params
 
 
 class RuaHttpServer:
@@ -37,6 +64,25 @@ class RuaHttpServer:
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._shutdown = threading.Event()
+        # Only frames explicitly requested by a viewer are kept, never the full camera stream.
+        self._snapshots: deque[RuaFrameBundle] = deque(maxlen=3)
+        self._snapshot_lock = threading.Lock()
+
+    def _frame(self, seq: int | None, *, retain: bool) -> RuaFrameBundle | None:
+        with self._snapshot_lock:
+            frame = self.runtime.sim.get_latest_frames()
+            if frame is None or frame.spatial is None:
+                self._snapshots.clear()
+                return frame
+            if self._snapshots:
+                previous = self._snapshots[-1]
+                if previous.seq > frame.seq or previous.spatial.mode != frame.spatial.mode:
+                    self._snapshots.clear()
+            if seq is not None and seq != frame.seq:
+                return next((item for item in self._snapshots if item.seq == seq), frame)
+            if retain and (not self._snapshots or self._snapshots[-1].seq != frame.seq):
+                self._snapshots.append(frame)
+            return frame
 
     @property
     def bound_port(self) -> int:
@@ -66,13 +112,88 @@ class RuaHttpServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _send_bytes(self, code: int, content_type: str, data: bytes) -> None:
+            def _send_bytes(
+                self, code: int, content_type: str, data: bytes, frame: RuaFrameBundle | None = None
+            ) -> None:
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
+                if frame is not None:
+                    self.send_header("X-Frame-Seq", str(frame.seq))
+                    self.send_header("X-Frame-Sim-Time-S", str(frame.sim_time_s))
+                    self.send_header("X-Frame-Wall-Ts", str(frame.wall_ts))
                 self.end_headers()
                 self.wfile.write(data)
+
+            def _handle_frame(self, path: str, query: str) -> None:
+                camera = path.startswith("/api/camera/")
+                try:
+                    params = _frame_query(query, allow_sample=path == "/api/spatial", camera=camera)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid frame or pixel parameters"})
+                    return
+                seq = params.get("seq")
+                try:
+                    frame = server_ref._frame(seq, retain=path == "/api/spatial")
+                except RuntimeError:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Camera unavailable"})
+                    return
+                if frame is None:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "No camera frames yet"})
+                    return
+                if seq is not None and seq != frame.seq:
+                    self._send_json(
+                        HTTPStatus.CONFLICT, {"error": "Frame unavailable", "latest_seq": frame.seq}
+                    )
+                    return
+                if camera:
+                    cam = path[len("/api/camera/") : -4]
+                    jpg = {
+                        "d435": frame.d435_jpeg,
+                        "wrist": frame.wrist_jpeg,
+                        "d435_vlm": frame.d435_vlm_jpeg or frame.d435_jpeg,
+                        "wrist_vlm": frame.wrist_vlm_jpeg or frame.wrist_jpeg,
+                    }.get(cam)
+                    if jpg is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown camera"})
+                    else:
+                        self._send_bytes(HTTPStatus.OK, "image/jpeg", jpg, frame)
+                    return
+
+                spatial = frame.spatial
+                if spatial is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "No spatial observation for this frame"})
+                elif path == "/api/spatial/view.jpg":
+                    self._send_bytes(HTTPStatus.OK, "image/jpeg", spatial.view_jpeg, frame)
+                elif path != "/api/spatial":
+                    depth = path == "/api/spatial/depth.png"
+                    try:
+                        payload = spatial.depth_png() if depth else spatial.cloud_ply()
+                    except (ValueError, RuntimeError):
+                        self._send_json(
+                            HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Cannot encode this observation"}
+                        )
+                        return
+                    mime = "image/png" if depth else "application/octet-stream"
+                    self._send_bytes(HTTPStatus.OK, mime, payload, frame)
+                else:
+                    data = {
+                        "mode": spatial.mode,
+                        "seq": frame.seq,
+                        "sim_time_s": frame.sim_time_s,
+                        "wall_ts": frame.wall_ts,
+                        "metadata": spatial.metadata(),
+                    }
+                    if "u" in params:
+                        u, v = params["u"], params["v"]
+                        try:
+                            sample = spatial.sample(u, v)
+                        except ValueError:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Pixel outside front image"})
+                            return
+                        data.update(u=u, v=v, depth_m=sample["depth_m"], xyz_m=sample["xyz_m"])
+                    self._send_json(HTTPStatus.OK, data)
 
             def _read_json(self) -> dict[str, Any]:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -135,7 +256,8 @@ class RuaHttpServer:
                         pass
 
             def do_GET(self) -> None:
-                path = urlparse(self.path).path
+                url = urlparse(self.path)
+                path = url.path
                 if path in ("/", "/index.html"):
                     self._send_bytes(
                         HTTPStatus.OK, "text/html; charset=utf-8", RUA_WEB_UI_HTML.encode("utf-8")
@@ -161,23 +283,8 @@ class RuaHttpServer:
                 if path == "/api/events":
                     self._handle_sse()
                     return
-                if path.startswith("/api/camera/") and path.endswith(".jpg"):
-                    cam = path[len("/api/camera/") : -4]
-                    bundle = server_ref.runtime.sim.get_latest_frames()
-                    if bundle is None:
-                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "No camera frames yet"})
-                        return
-                    mapping = {
-                        "d435": bundle.d435_jpeg,
-                        "wrist": bundle.wrist_jpeg,
-                        "d435_vlm": bundle.d435_vlm_jpeg or bundle.d435_jpeg,
-                        "wrist_vlm": bundle.wrist_vlm_jpeg or bundle.wrist_jpeg,
-                    }
-                    jpg = mapping.get(cam)
-                    if jpg is None:
-                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown camera: {cam}"})
-                    else:
-                        self._send_bytes(HTTPStatus.OK, "image/jpeg", jpg)
+                if path in _SPATIAL_ROUTES or (path.startswith("/api/camera/") and path.endswith(".jpg")):
+                    self._handle_frame(path, url.query)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
 
@@ -238,6 +345,8 @@ class RuaHttpServer:
                             ),
                             timeout=30.0,
                         )
+                        with server_ref._snapshot_lock:
+                            server_ref._snapshots.clear()
                         self._send_json(HTTPStatus.OK, res)
                         return
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
@@ -255,6 +364,8 @@ class RuaHttpServer:
             self._httpd.shutdown()
             self._httpd.server_close()
             self._httpd = None
+        with self._snapshot_lock:
+            self._snapshots.clear()
 
 
 async def _subscribe(rt: RuaRuntime) -> asyncio.Queue:

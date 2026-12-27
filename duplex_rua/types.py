@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal, Protocol
 
 
 def format_ts(ts: float | None = None) -> str:
@@ -125,6 +125,39 @@ class RuaActionResult:
         }
 
 
+MotionState = Literal["stationary", "steady", "changing", "unknown"]
+
+
+@dataclass(frozen=True)
+class TaskContext:
+    """Visual hypotheses for a single user goal. Never parsed as robot commands."""
+
+    goal: str
+    scene: str
+    motion: str
+    strategy: str
+    risks: str
+    success: str
+    uncertainty: str
+    # The target for the next interaction, not all objects in the scene.
+    motion_state: MotionState = "unknown"
+
+    def to_dict(self) -> dict[str, str]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class RuaPlan:
+    """Visual guidance for the fast loop, with an independent motion-stop signal."""
+
+    advice: str
+    emergency_stop: bool = False
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"advice": self.advice, "emergency_stop": self.emergency_stop, "reason": self.reason}
+
+
 @dataclass
 class RuaReflection:
     """Structured JSON decision returned by the Slow Reflector / Verifier."""
@@ -146,6 +179,19 @@ class RuaReflection:
         }
 
 
+class RuaSpatialFrame(Protocol):
+    """Optional aligned metric observation. Pixel queries always use the front RGB grid."""
+
+    mode: Literal["depth", "cloud"]
+    view_jpeg: bytes
+    view_description: str
+
+    def sample(self, u: int, v: int) -> dict[str, Any]: ...
+    def metadata(self) -> dict[str, Any]: ...
+    def depth_png(self) -> bytes: ...
+    def cloud_ply(self) -> bytes: ...
+
+
 @dataclass
 class RuaFrameBundle:
     """Synchronized dual-camera JPEG snapshot (640x480 Front D435 + Wrist Cam)."""
@@ -160,6 +206,13 @@ class RuaFrameBundle:
     d435_path: str | None = None
     wrist_path: str | None = None
     proprio: dict[str, Any] | None = None
+    spatial: RuaSpatialFrame | None = None
+    spatial_path: str | None = None
+
+    @property
+    def image_paths(self) -> list[str]:
+        """Model-facing images in order. Raw geometry is never uploaded."""
+        return [p for p in (self.d435_path, self.wrist_path, self.spatial_path) if p]
 
     @property
     def ts_str(self) -> str:

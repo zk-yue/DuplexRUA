@@ -73,8 +73,11 @@ def resolve_plane_z(plane: str | float | None) -> float:
         key = plane.strip().lower()
         if key in PLANE_Z_PRESETS:
             return PLANE_Z_PRESETS[key]
-        return float(key)
-    return float(plane)
+        plane = key
+    z = float(plane)
+    if not math.isfinite(z):
+        raise ValueError("Projection plane height must be finite")
+    return z
 
 
 _HOME_RE = re.compile(

@@ -24,9 +24,9 @@ from scipy.spatial.transform import Rotation
 from duplex_rua.types import RuaFrameBundle
 from isaac.control.protocol import clamp_eef_position, normalize_quat_wxyz, resolve_gripper_command
 from isaac.control.server import encode_rgb_jpeg
-from isaac.tasks.conveyor_pick_spec import clamp_conveyor_tcp_z
+from isaac.tasks.conveyor_pick_spec import CONVEYOR_LENGTH_Y, clamp_conveyor_tcp_z
 from isaac.tasks.rgb_stack_spec import CUBE_SIZE, TASK_HOME_TCP
-from isaac.workcell.geometry import POSITION_STEP_M, ROTATION_STEP_RAD
+from isaac.workcell.geometry import CAMERA_CLIP, POSITION_STEP_M, ROTATION_STEP_RAD
 
 from .camera_calib import (
     annotate_d435_for_vlm,
@@ -36,10 +36,14 @@ from .camera_calib import (
     wrist_shadow_pixel,
 )
 from .goals import detect_held_cube, evaluate_rua_goal
+from .spatial import FrontCamera
+from .spatial_frame import FrontSpatialFrame
 
 if TYPE_CHECKING:
     from isaac.tasks.rgb_stack import RgbStackEnv
     from isaac.tasks.video_recorder import AsyncDualViewRecorder
+
+_MIN_PASS_SPEED = 1e-6
 
 
 def _finite(value: float, name: str) -> float:
@@ -54,9 +58,19 @@ def _quat_to_rot(quat_wxyz: np.ndarray) -> np.ndarray:
     return Rotation.from_quat([q[1], q[2], q[3], q[0]]).as_matrix()
 
 
+def _same_pose(expected: tuple, actual: tuple) -> bool:
+    """Accept sub-0.1 mm and ~0.1 degree solver noise, including opposite quaternion signs."""
+    pos, quat = expected
+    other_pos, other_quat = actual
+    return (
+        math.dist(pos, other_pos) <= 0.0001
+        and min(np.linalg.norm(quat - other_quat), np.linalg.norm(quat + other_quat)) <= 0.001
+    )
+
+
 @dataclass
 class _MotionRequest:
-    kind: str  # "move" | "gripper" | "home" | "reset"
+    kind: str  # "move" | "gripper" | "home" | "reset" | "conveyor_pass"
     params: dict[str, Any]
     future: concurrent.futures.Future[dict[str, Any]] = field(default_factory=concurrent.futures.Future)
     steps_taken: int = 0
@@ -79,9 +93,14 @@ class RealtimeUr5Sim:
         *,
         recorder: AsyncDualViewRecorder | None = None,
         ui_capture_every: int = 2,
+        spatial_mode: str = "rgb",
     ):
         if not env.cfg.realtime:
             raise ValueError("RealtimeUr5Sim requires realtime=True")
+        if spatial_mode not in ("rgb", "depth", "cloud"):
+            raise ValueError("Expected spatial_mode rgb, depth or cloud")
+        self.spatial_mode = spatial_mode
+        self._front_camera: FrontCamera | None = None
         self.env = env
         self.recorder = recorder
         self._ui_capture_every = max(1, int(ui_capture_every))
@@ -109,6 +128,10 @@ class RealtimeUr5Sim:
         self._recent_step_ms: list[float] = []
         self._last_tick_end: float | None = None
         self._last_target_uv: tuple[float, float] | None = None
+        # Private to the physics thread. Replay never exposes the layout to either agent.
+        self._opening_layout: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
+        self._preview_speed: float | None = None
+        self._preview_end_tick: int = 0
 
         # Active motion progress fields (main thread only).
         self._move_target_pos: torch.Tensor | None = None
@@ -136,14 +159,17 @@ class RealtimeUr5Sim:
         self._cached_proprio: dict[str, Any] = {}
         self._cached_cubes: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._cached_conveyor: dict[str, Any] | None = None
+        self._pass_available = False
         self._cached_bundle: RuaFrameBundle | None = None
         self._frame_cond = threading.Condition()
         self._frame_seq: int = 0
+        self._frame_generation = 0
         self._fresh_capture_requested: bool = False
 
         # Background pinned-memory JPEG encoder (zero GPU stall on main thread).
-        self._pinned_pool: queue.Queue[tuple[torch.Tensor, torch.Tensor]] | None = None
-        self._pinned_shapes: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+        self._pinned_pool: queue.Queue[tuple[torch.Tensor, ...]] | None = None
+        self._pinned_shapes: tuple[tuple[int, ...], ...] | None = None
+        self._encode_error: Exception | None = None
         self._encode_cond = threading.Condition()
         self._encode_job: tuple | None = None
         self._encode_thread = threading.Thread(
@@ -159,6 +185,22 @@ class RealtimeUr5Sim:
     def get_conveyor_state(self) -> dict[str, Any] | None:
         with self._state_lock:
             return dict(self._cached_conveyor) if self._cached_conveyor is not None else None
+
+    # Fixed camera geometry only. The runtime supplies its own reference points.
+    project_front = staticmethod(world_to_pixel)
+    unproject_front = staticmethod(pixel_to_world_xy)
+
+    def can_replay_observation(self) -> bool:
+        """An armed, stopped belt can run a pass in either direction at nonzero speed."""
+        with self._state_lock:
+            return self._pass_available
+
+    def _cache_conveyor_locked(self, state: dict[str, Any] | None) -> None:
+        # Only the physics thread reads the unrounded speed. The runtime gets a boolean.
+        self._cached_conveyor = state
+        self._pass_available = (
+            state is not None and abs(getattr(self.env, "belt_speed", 0.0)) > _MIN_PASS_SPEED
+        )
 
     def submit_conveyor_control(
         self,
@@ -179,6 +221,14 @@ class RealtimeUr5Sim:
         with self._lock:
             self._pending_conveyor_cmds.append((cmd, fut))
         return fut
+
+    def submit_observation_pass(self, phase: str) -> concurrent.futures.Future[dict[str, Any]]:
+        """Rewind one experiment on the simulation thread without resetting the runtime goal."""
+        if not self.is_conveyor or phase not in ("observe", "pause", "execute"):
+            raise ValueError("Expected a conveyor pass phase: observe, pause or execute")
+        return self._submit("conveyor_pass", {"phase": phase})
+
+    submit_conveyor_pass = submit_observation_pass
 
     def set_hud(self, header: str, status: str, *, completed: bool = False) -> None:
         with self._state_lock:
@@ -384,7 +434,12 @@ class RealtimeUr5Sim:
 
     def get_latest_frames(self) -> RuaFrameBundle | None:
         with self._frame_cond:
+            self._check_encoder()
             return self._cached_bundle
+
+    def _check_encoder(self) -> None:
+        if self._encode_error is not None:
+            raise RuntimeError("Camera frame encoding failed") from self._encode_error
 
     def request_fresh_frames(self, timeout_s: float = 0.8) -> RuaFrameBundle | None:
         """Wait for a newly rendered & JPEG-encoded dual-camera frame bundle after current tick."""
@@ -397,31 +452,109 @@ class RealtimeUr5Sim:
             self._frame_cond.wait_for(
                 lambda: (
                     self._stop_event.is_set()
+                    or self._encode_error is not None
                     or (self._cached_bundle is not None and self._cached_bundle.sim_time_s > request_sim_time)
                 ),
                 timeout=timeout_s,
             )
+            self._check_encoder()
             return self._cached_bundle
 
     # ------------------------------------------------------------------ Main simulation thread
     def initialize_on_main_thread(self, *, seed: int = 0, randomize_cubes: bool = True) -> None:
         """Reset environment on the main thread and capture the opening camera frame."""
-        self.env.reset(seed=seed, options={"randomize_cubes": bool(randomize_cubes)})
+        self._reset_workcell(seed, {"randomize_cubes": bool(randomize_cubes)})
+        self._step_count = 0
+        self._sim_time_s = 0.0
+        self._publish_proprio_and_cubes()
+        self._schedule_camera_encode(force=True)
+        # Wait briefly for first frame so UI and opening prompt have an image ready immediately.
+        with self._frame_cond:
+            self._frame_cond.wait_for(
+                lambda: self._cached_bundle is not None or self._encode_error is not None, timeout=1.0
+            )
+            self._check_encoder()
+
+    def _reset_workcell(self, seed: int | None, options: dict[str, Any]) -> None:
+        self.env.reset(seed=seed, options=options)
+        self._front_camera = None
+        if self.is_conveyor and "cube_poses" not in options:
+            # Snapshot even unseeded randomized layouts before auto-start can advance the belt.
+            self._opening_layout = {
+                k: (pos.copy(), quat.copy()) for k, (pos, quat) in self.env.get_cube_poses().items()
+            }
         self._home_q = self.env.wrist_q.detach().clone()
         self._home_rot_inv = _quat_to_rot(self._home_q.cpu().numpy()).T
         self._hold_pos = self.env.tcp.detach().clone()
         self._target_q = self._home_q.clone()
         self._hold_q = self._home_q.clone()
         self._gripper_cmd = -1.0
-        self._step_count = 0
-        self._sim_time_s = 0.0
         self._recent_step_ms.clear()
         self._last_tick_end = None
-        self._publish_proprio_and_cubes()
-        self._schedule_camera_encode(force=True)
-        # Wait briefly for first frame so UI and opening prompt have an image ready immediately.
+        with self._state_lock:
+            self._last_target_uv = None
+        # A JPEG from the previous pass may still be encoding when reset returns.
         with self._frame_cond:
-            self._frame_cond.wait_for(lambda: self._cached_bundle is not None, timeout=1.0)
+            self._frame_generation += 1
+            self._cached_bundle = None
+
+    def _cancel_preview(self) -> None:
+        if self._preview_speed is not None:
+            self.env.set_belt_running(False)
+            self._preview_speed = None
+
+    def _conveyor_pass(self, req: _MotionRequest) -> None:
+        """Run one deck length in simulation time, independent of wall time and looping."""
+        phase = req.params["phase"]
+        if req.future.cancelled():
+            return
+        if phase == "observe":
+            speed = _finite(self.env.belt_speed, "speed")
+            if abs(speed) <= _MIN_PASS_SPEED:
+                raise ValueError("A full observation pass needs a nonzero conveyor speed")
+        else:
+            speed = self._preview_speed
+            if speed is None or self._step_count < self._preview_end_tick:
+                raise ValueError("No completed observation pass. Reset the scene and retry")
+        duration = CONVEYOR_LENGTH_Y / abs(speed)
+        if phase != "pause":
+            if (
+                self._opening_layout is None
+                or self._gripper_cmd > -0.9
+                or torch.dist(*self.env.surfaces).item() <= self.env.cfg.cube_size + 0.015
+                or math.dist(self.env.tcp.tolist(), TASK_HOME_TCP) > 0.02
+                or abs(float(torch.dot(self.env.wrist_q, self._home_q))) < 0.995
+            ):
+                raise ValueError("Return home with an open gripper or reset the scene before replay")
+            home = (TASK_HOME_TCP, self._home_q.cpu().numpy())
+            options = {"cube_poses": self._opening_layout, "belt_speed": speed, "belt_running": False}
+            for attempt in range(2):
+                if phase == "execute" or attempt:
+                    # A pose-only rewind can pass every pose check yet lose tabletop
+                    # collisions after a full traversal. Rebuild PhysX before restoring
+                    # the layout, after the home/gripper checks and outside both clocks.
+                    self.env.sim.reset(soft=False)
+                self._reset_workcell(None, options)
+                if req.future.cancelled() or self._preempt_reason is not None:
+                    self._cancel_preview()
+                    req.finish(ok=True, preempted=True, reached=False)
+                    return
+                restored = self.env.get_cube_poses()
+                if (
+                    _same_pose(home, (self._hold_pos.cpu().numpy(), self._home_q.cpu().numpy()))
+                    and restored.keys() == self._opening_layout.keys()
+                    and all(_same_pose(pose, restored[key]) for key, pose in self._opening_layout.items())
+                ):
+                    break
+            else:
+                raise ValueError("The original scene could not be restored. Reset the scene and retry")
+            self._preview_speed = speed if phase == "observe" else None
+            self._preview_end_tick = self._step_count + math.ceil(duration / self.env.step_dt)
+            self.env.set_belt_running(True)
+        else:
+            self.env.set_belt_running(False)
+        self._publish_proprio_and_cubes()
+        req.finish(ok=True, preempted=False, reached=True, sim_time_s=self._sim_time_s, duration_s=duration)
 
     def _rpy_to_quat(self, roll_rad: float, pitch_rad: float, yaw_rad: float) -> torch.Tensor:
         """Build full 6-DoF world quaternion relative to the upright home wrist frame."""
@@ -487,7 +620,7 @@ class RealtimeUr5Sim:
                 "last_target_uv": list(self._last_target_uv) if self._last_target_uv else None,
             }
             self._cached_cubes = cubes
-            self._cached_conveyor = conveyor_state
+            self._cache_conveyor_locked(conveyor_state)
 
     def _begin_motion(self, req: _MotionRequest) -> None:
         self._active_req = req
@@ -498,15 +631,7 @@ class RealtimeUr5Sim:
                 reset_opts["belt_speed"] = p["belt_speed"]
             if "belt_running" in p:
                 reset_opts["belt_running"] = p["belt_running"]
-            self.env.reset(seed=p.get("seed"), options=reset_opts)
-            self._home_q = self.env.wrist_q.detach().clone()
-            self._home_rot_inv = _quat_to_rot(self._home_q.cpu().numpy()).T
-            self._hold_pos = self.env.tcp.detach().clone()
-            self._target_q = self._home_q.clone()
-            self._hold_q = self._home_q.clone()
-            self._gripper_cmd = -1.0
-            self._recent_step_ms.clear()
-            self._last_tick_end = None
+            self._reset_workcell(p.get("seed"), reset_opts)
             self._active_req = None
             self._publish_proprio_and_cubes()
             self._schedule_camera_encode(force=True)
@@ -657,16 +782,22 @@ class RealtimeUr5Sim:
             force_capture, self._fresh_capture_requested = self._fresh_capture_requested, False
             conveyor_cmds, self._pending_conveyor_cmds = self._pending_conveyor_cmds, []
 
+        if reason is not None or (new_req is not None and new_req.kind == "reset"):
+            self._cancel_preview()
         if conveyor_cmds and self.is_conveyor:
             for cmd, fut in conveyor_cmds:
+                if fut.cancelled():
+                    continue
                 try:
+                    if self._preview_speed is not None:
+                        raise ValueError("Conveyor controls are locked during observation and analysis")
                     if "speed" in cmd:
                         self.env.set_belt_speed(cmd["speed"])
                     if "running" in cmd:
                         self.env.set_belt_running(cmd["running"])
                     st = self.env.get_conveyor_state()
                     with self._state_lock:
-                        self._cached_conveyor = st
+                        self._cache_conveyor_locked(st)
                     if not fut.done():
                         fut.set_result({"supported": True, **st})
                 except Exception as exc:
@@ -681,13 +812,26 @@ class RealtimeUr5Sim:
             self._active_req.finish(ok=True, preempted=True, reached=False, reason=reason or "superseded")
             self._active_req = None
             force_capture = True
-        if new_req is not None:
+        if new_req is not None and new_req.kind == "conveyor_pass":
+            try:
+                self._conveyor_pass(new_req)
+                force_capture = True
+            except Exception as exc:
+                self._cancel_preview()
+                if not new_req.future.done():
+                    new_req.future.set_exception(exc)
+        elif new_req is not None and self._preview_speed is not None:
+            new_req.finish(ok=False, preempted=False, reached=False, error="observation_in_progress")
+        elif new_req is not None:
             self._begin_motion(new_req)
 
         self.env.step(self._compute_action_for_tick())
         result = self._check_motion_after_step()
         self._step_count += 1
         self._sim_time_s = self._step_count * self.env.step_dt
+        if self._preview_speed is not None and self._step_count == self._preview_end_tick:
+            self.env.set_belt_running(False)
+            force_capture = True
         # Consecutive tick timestamps include servo, rendering, recorder and
         # snapshot costs. Timing env.step alone excludes work between steps.
         now = time.perf_counter()
@@ -729,11 +873,24 @@ class RealtimeUr5Sim:
 
     # ------------------------------------------------------------------ Async pinned-memory camera encode
     def _schedule_camera_encode(self, *, force: bool = False) -> None:
+        self._check_encoder()
         wall_ts = time.time()
         sensors = self.env.scene.sensors
-        d435_t = sensors["table_cam"].data.output["rgb"][0, :, :, :3].detach().contiguous()
+        front = sensors["table_cam"].data
+        d435_t = front.output["rgb"][0, :, :, :3].detach().contiguous()
         wrist_data = sensors["wrist_cam"].data
         wrist_t = wrist_data.output["rgb"][0, :, :, :3].detach().contiguous()
+        tensors = (d435_t, wrist_t)
+        if self.spatial_mode != "rgb":
+            if self._front_camera is None:
+                # The front camera is fixed for the duration of a scene generation.
+                self._front_camera = FrontCamera(
+                    front.intrinsic_matrices[0].detach().cpu().numpy(),
+                    front.pos_w[0].detach().cpu().numpy(),
+                    front.quat_w_ros[0].detach().cpu().numpy(),
+                    CAMERA_CLIP,
+                )
+            tensors += (front.output["distance_to_image_plane"][0].detach().contiguous(),)
         with self._state_lock:
             target_uv = self._last_target_uv
             proprio = dict(self._cached_proprio)
@@ -741,14 +898,8 @@ class RealtimeUr5Sim:
         wrist_uv: tuple[float, float] | None = None
         if proprio and proprio.get("eef_pose", {}).get("position"):
             tcp = proprio["eef_pose"]["position"]
-            gap_mm = float(proprio.get("gripper", {}).get("gap_mm", 85.0))
-            # On the conveyor workcell, project onto the belt cube-top plane (0.081 m)
-            # while tracking/approaching with an open gripper, and onto the tabletop
-            # cube-top plane (0.045 m) while carrying a held cube to the front drop zone.
-            if self.is_conveyor and gap_mm >= 60.0:
-                ref_plane_z = float(getattr(self.env, "belt_cube_top_z", self.env.cfg.cube_size))
-            else:
-                ref_plane_z = float(self.env.cfg.cube_size)
+            # A fixed world reference keeps both markers independent of task geometry and grasp state.
+            ref_plane_z = 0.0
             try:
                 tcp_shadow_uv = world_to_pixel((tcp[0], tcp[1], ref_plane_z))
             except ValueError:
@@ -758,17 +909,12 @@ class RealtimeUr5Sim:
             wrist_uv = wrist_shadow_pixel(tuple(tcp), wrist_pose[:3], wrist_pose[3:], plane_z=ref_plane_z)
         sim_t = self._sim_time_s
 
-        if d435_t.device.type == "cuda" and wrist_t.device.type == "cuda":
-            shapes = (tuple(d435_t.shape), tuple(wrist_t.shape))
+        if all(t.is_cuda for t in tensors):
+            shapes = tuple(tuple(t.shape) for t in tensors)
             if self._pinned_pool is None or self._pinned_shapes != shapes:
-                pool: queue.Queue[tuple[torch.Tensor, torch.Tensor]] = queue.Queue()
+                pool: queue.Queue[tuple[torch.Tensor, ...]] = queue.Queue()
                 for _ in range(3):
-                    pool.put(
-                        (
-                            torch.empty(shapes[0], dtype=torch.uint8, pin_memory=True),
-                            torch.empty(shapes[1], dtype=torch.uint8, pin_memory=True),
-                        )
-                    )
+                    pool.put(tuple(torch.empty_like(t, device="cpu", pin_memory=True) for t in tensors))
                 self._pinned_pool = pool
                 self._pinned_shapes = shapes
             pool = self._pinned_pool
@@ -778,22 +924,17 @@ class RealtimeUr5Sim:
                 if not force:
                     return
                 slot = pool.get(timeout=0.5)
-            slot[0].copy_(d435_t, non_blocking=True)
-            slot[1].copy_(wrist_t, non_blocking=True)
+            for dest, src in zip(slot, tensors, strict=True):
+                dest.copy_(src, non_blocking=True)
             ev = torch.cuda.Event()
             ev.record()
-            job = (slot[0].numpy(), slot[1].numpy(), ev, (pool, slot))
+            job = (tuple(t.numpy() for t in slot), self._front_camera, ev, (pool, slot))
         else:
-            job = (
-                d435_t.cpu().numpy().copy(),
-                wrist_t.cpu().numpy().copy(),
-                None,
-                None,
-            )
+            job = (tuple(t.cpu().numpy().copy() for t in tensors), self._front_camera, None, None)
 
         # Pair the camera images and their TCP overlay with the exact same
         # proprioception snapshot, even if JPEG encoding finishes ticks later.
-        job = (*job, target_uv, tcp_shadow_uv, wrist_uv, sim_t, wall_ts, proprio)
+        job = (*job, target_uv, tcp_shadow_uv, wrist_uv, sim_t, wall_ts, proprio, self._frame_generation)
         old_release = None
         with self._encode_cond:
             if self._encode_job is not None:
@@ -815,8 +956,8 @@ class RealtimeUr5Sim:
                 self._encode_job = None
 
             (
-                d435_np,
-                wrist_np,
+                images,
+                camera,
                 cuda_ev,
                 release_info,
                 target_uv,
@@ -825,10 +966,17 @@ class RealtimeUr5Sim:
                 sim_t,
                 wall_ts,
                 proprio,
+                generation,
             ) = job
             try:
                 if cuda_ev is not None:
                     cuda_ev.synchronize()
+                d435_np, wrist_np = images[:2]
+                spatial = (
+                    FrontSpatialFrame(self.spatial_mode, camera, images[2], d435_np)
+                    if camera is not None
+                    else None
+                )
                 d435_raw_jpg = encode_rgb_jpeg(d435_np, quality=84)
                 wrist_raw_jpg = encode_rgb_jpeg(wrist_np, quality=84)
                 d435_vlm_jpg = encode_rgb_jpeg(
@@ -838,12 +986,19 @@ class RealtimeUr5Sim:
                 wrist_vlm_jpg = encode_rgb_jpeg(
                     annotate_wrist_for_vlm(wrist_np, tcp_shadow_uv=wrist_uv), quality=86
                 )
+            except Exception as exc:
+                with self._frame_cond:
+                    self._encode_error = exc
+                    self._frame_cond.notify_all()
+                return
             finally:
                 if release_info is not None:
                     pool, slot = release_info
                     pool.put(slot)
 
             with self._frame_cond:
+                if generation != self._frame_generation:
+                    continue
                 self._frame_seq += 1
                 self._cached_bundle = RuaFrameBundle(
                     d435_jpeg=d435_raw_jpg,
@@ -854,6 +1009,7 @@ class RealtimeUr5Sim:
                     sim_time_s=sim_t,
                     wall_ts=wall_ts,
                     proprio=proprio,
+                    spatial=spatial,
                 )
                 self._frame_cond.notify_all()
 

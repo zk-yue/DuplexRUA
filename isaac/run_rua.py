@@ -5,20 +5,187 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import signal
 import sys
 import threading
 import traceback
+from dataclasses import replace
 from pathlib import Path
-
-from isaaclab.app import AppLauncher
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _positive_seconds(value: str) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("expected a finite positive number of seconds")
+    return seconds
+
+
+_planner_interval = _positive_seconds
+
+
+def _add_understanding_args(parser: argparse.ArgumentParser) -> None:
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--task-understanding",
+        action="store_true",
+        help="Enable initial visual analysis. Auto selects the observation method for each goal.",
+    )
+    modes.add_argument(
+        "--understanding-control-wait",
+        type=_positive_seconds,
+        default=0.0,
+        metavar="SECONDS",
+        help="Wait before execution without sending a summary request (experiment control)",
+    )
+    parser.add_argument(
+        "--understanding-mode",
+        choices=("auto", "replay", "brief"),
+        help="Enable initial analysis. Auto uses replay when a full repeatable pass is available, "
+        "otherwise a brief clip. A timeout selects brief in auto mode.",
+    )
+    parser.add_argument(
+        "--understanding-provider",
+        choices=("codex", "deepseek"),
+        help="Independent analysis provider (default Codex, or action provider for bounded observations)",
+    )
+    parser.add_argument(
+        "--understanding-model",
+        default="",
+        help="Analysis model (default gpt-6.3-astra, or action model for bounded observations)",
+    )
+    parser.add_argument(
+        "--understanding-timeout",
+        type=_positive_seconds,
+        metavar="SECONDS",
+        help="Opt into a bounded wait for a brief clip (default: wait for the summary)",
+    )
+    parser.add_argument(
+        "--understanding-effort",
+        default="",
+        help="Analysis effort (default high, or DeepSeek none / Codex low for bounded observations)",
+    )
+
+
+def _resolve_understanding_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Validate explicit choices. Auto selects the capture method when each goal starts."""
+    if args.understanding_mode and args.understanding_control_wait:
+        parser.error("--understanding-mode cannot be used with --understanding-control-wait")
+    if args.understanding_mode:
+        args.task_understanding = True
+    args.understanding_mode = args.understanding_mode or "auto"
+    if args.understanding_mode == "replay":
+        if args.scene != "conveyor":
+            parser.error("--understanding-mode replay requires --scene conveyor")
+        if args.understanding_timeout is not None:
+            parser.error("--understanding-timeout applies only to brief mode")
+    elif args.understanding_timeout is not None:
+        args.understanding_mode = "brief"
+    args.understanding_provider = args.understanding_provider or (
+        "codex" if args.understanding_timeout is None else args.provider
+    )
+
+
+def _build_understanding(args: argparse.Namespace, llm):
+    """Keep observation history and credentials separate from the action and planning sessions."""
+    if not args.task_understanding:
+        return None
+    from duplex_rua.prompts import TASK_UNDERSTANDING_SYSTEM_PROMPT
+
+    unbounded = args.understanding_timeout is None
+    if args.understanding_provider == "codex":
+        from duplex_rua.codex_client import CodexTerraClient, CodexTerraConfig
+
+        cfg = llm.cfg if args.provider == "codex" else CodexTerraConfig()
+        return CodexTerraClient(
+            replace(
+                cfg,
+                model=args.understanding_model or ("gpt-6.3-astra" if unbounded else cfg.model),
+                system_prompt=TASK_UNDERSTANDING_SYSTEM_PROMPT,
+                reflect_effort=args.understanding_effort or ("high" if unbounded else "low"),
+                isolated_planner=True,
+            )
+        )
+    from duplex_rua.deepseek_client import DeepSeekRuaClient, DeepSeekRuaConfig
+
+    cfg = llm.cfg if args.provider == "deepseek" else DeepSeekRuaConfig(base_url=args.base_url)
+    return DeepSeekRuaClient(
+        replace(
+            cfg,
+            model=args.understanding_model or cfg.model,
+            system_prompt=TASK_UNDERSTANDING_SYSTEM_PROMPT,
+            reflect_effort=args.understanding_effort or ("high" if unbounded else "none"),
+            timeout_s=None if unbounded else cfg.timeout_s,
+            reflect_max_tokens=4096 if unbounded else cfg.reflect_max_tokens,
+            max_kept_image_turns=1,
+            compact_history=False,
+        )
+    )
+
+
+def _build_clients(args: argparse.Namespace, control_mode: str):
+    """Use separate histories and transports so a planner turn cannot stall or cancel an action."""
+    from duplex_rua.prompts import PLANNER_SYSTEM_PROMPT, system_prompt_for_mode
+
+    system_prompt = system_prompt_for_mode(control_mode)
+    planner = None
+    if args.provider == "codex":
+        from duplex_rua.codex_client import CodexTerraClient, CodexTerraConfig
+
+        llm = CodexTerraClient(
+            CodexTerraConfig(
+                model=args.model or "gpt-6.1-terra",
+                fast_effort=args.fast_effort,
+                reflect_effort=args.reflect_effort,
+                system_prompt=system_prompt,
+            )
+        )
+        if args.parallel_planning:
+            planner = CodexTerraClient(
+                replace(
+                    llm.cfg,
+                    model=args.planner_model or llm.model,
+                    system_prompt=PLANNER_SYSTEM_PROMPT,
+                    reflect_effort=args.planner_effort or args.reflect_effort,
+                    isolated_planner=True,
+                )
+            )
+    else:
+        from duplex_rua.deepseek_client import DeepSeekRuaClient, DeepSeekRuaConfig
+
+        is_delta = control_mode == "delta"
+        llm = DeepSeekRuaClient(
+            DeepSeekRuaConfig(
+                base_url=args.base_url,
+                model=args.model,
+                fast_max_tokens=96 if is_delta else 384,
+                max_kept_image_turns=3 if is_delta else 5,
+                compact_history=is_delta,
+                reflect_effort=args.reflect_effort,
+                system_prompt=system_prompt,
+            )
+        )
+        if args.parallel_planning:
+            planner = DeepSeekRuaClient(
+                replace(
+                    llm.cfg,
+                    model=args.planner_model or llm.model,
+                    system_prompt=PLANNER_SYSTEM_PROMPT,
+                    reflect_effort=args.planner_effort or args.reflect_effort,
+                    max_kept_image_turns=2,
+                )
+            )
+    return llm, planner
+
+
 def main() -> None:
+    from isaaclab.app import AppLauncher
+
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    _add_understanding_args(parser)
     parser.add_argument("--host", default="127.0.0.1", help="HTTP/SSE server host (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8770, help="HTTP/SSE server port (default 8770)")
     parser.add_argument(
@@ -35,7 +202,27 @@ def main() -> None:
         "--fast-effort", default="low", help="Codex reasoning effort for FAST_ACTION (default low)"
     )
     parser.add_argument(
-        "--reflect-effort", default="low", help="Reasoning effort for LOW_THINK_REFLECT (default low)"
+        "--reflect-effort", default="low", help="Reasoning effort for planning and verification (default low)"
+    )
+    parser.add_argument(
+        "--no-parallel-planning",
+        dest="parallel_planning",
+        action="store_false",
+        help="Disable the visual planner without affecting verification or optional task understanding",
+    )
+    parser.add_argument(
+        "--planner-model", default="", help="Planner model on the same provider (defaults to --model)"
+    )
+    parser.add_argument(
+        "--planner-effort",
+        default="",
+        help="Planner reasoning effort (defaults to --reflect-effort). Use none on DeepSeek to disable extra thinking.",
+    )
+    parser.add_argument(
+        "--planner-interval",
+        type=_planner_interval,
+        default=3.0,
+        help="Minimum seconds between planner request starts (default 3.0)",
     )
     parser.add_argument(
         "--scene",
@@ -86,6 +273,12 @@ def main() -> None:
         help="Preempted goal for --scene stack --auto-demo",
     )
     parser.add_argument(
+        "--spatial-mode",
+        choices=("rgb", "depth", "cloud"),
+        default="rgb",
+        help="Keep both RGB views, optionally add front optical depth or a world point-cloud height map",
+    )
+    parser.add_argument(
         "--control-mode",
         choices=("primitive", "delta"),
         default=None,
@@ -101,9 +294,10 @@ def main() -> None:
     AppLauncher.add_app_launcher_args(parser)
     parser.set_defaults(rendering_mode="quality")
     args = parser.parse_args()
+    _resolve_understanding_args(args, parser)
 
-    if args.provider == "deepseek":
-        from duplex_rua.deepseek_client import DeepSeekRuaClient, DeepSeekRuaConfig, load_dotenv_file
+    if args.provider == "deepseek" or (args.task_understanding and args.understanding_provider == "deepseek"):
+        from duplex_rua.deepseek_client import load_dotenv_file
 
         load_dotenv_file(ROOT / ".env.local")
         load_dotenv_file(ROOT / ".env")
@@ -131,14 +325,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sig)
 
     try:
-        from duplex_rua.codex_client import CodexTerraClient, CodexTerraConfig
         from duplex_rua.history import RuaHistoryStore
-        from duplex_rua.prompts import (
-            RUA_CONVEYOR_DELTA_SYSTEM_PROMPT,
-            RUA_CONVEYOR_SYSTEM_PROMPT,
-            RUA_DELTA_SYSTEM_PROMPT,
-            RUA_SYSTEM_PROMPT,
-        )
         from duplex_rua.runtime import RuaRuntime, RuaRuntimeConfig
         from duplex_rua.server import RuaHttpServer
         from isaac.rua.realtime_sim import RealtimeUr5Sim
@@ -171,6 +358,8 @@ def main() -> None:
             env_class = RgbStackEnv
         cfg.sim.device = args.device
         cfg.sim.render.rendering_mode = args.rendering_mode
+        if args.spatial_mode != "rgb":
+            cfg.scene.table_cam.data_types = ["rgb", "distance_to_image_plane"]
         env = env_class(cfg)
         recorder = (
             AsyncDualViewRecorder(
@@ -182,7 +371,7 @@ def main() -> None:
             if args.video
             else None
         )
-        sim = RealtimeUr5Sim(env, recorder=recorder, ui_capture_every=2)
+        sim = RealtimeUr5Sim(env, recorder=recorder, ui_capture_every=2, spatial_mode=args.spatial_mode)
         sim.initialize_on_main_thread(seed=args.seed, randomize_cubes=not args.no_randomize)
 
         # Dedicated asyncio event loop thread for VLM streaming + RUA runtime.
@@ -190,38 +379,22 @@ def main() -> None:
         loop_ready = threading.Event()
 
         is_delta = control_mode == "delta"
-        if args.scene == "conveyor":
-            sys_prompt = RUA_CONVEYOR_DELTA_SYSTEM_PROMPT if is_delta else RUA_CONVEYOR_SYSTEM_PROMPT
-        else:
-            sys_prompt = RUA_DELTA_SYSTEM_PROMPT if is_delta else RUA_SYSTEM_PROMPT
         history = RuaHistoryStore(runs_dir=ROOT / "outputs/rua_runs")
-        if args.provider == "codex":
-            llm = CodexTerraClient(
-                CodexTerraConfig(
-                    model=args.model or "gpt-6.1-terra",
-                    fast_effort=args.fast_effort,
-                    reflect_effort=args.reflect_effort,
-                    system_prompt=sys_prompt,
-                )
-            )
-        else:
-            llm = DeepSeekRuaClient(
-                DeepSeekRuaConfig(
-                    base_url=args.base_url,
-                    model=args.model,
-                    fast_max_tokens=96 if is_delta else 384,
-                    max_kept_image_turns=3 if is_delta else 5,
-                    reflect_effort=args.reflect_effort,
-                    system_prompt=sys_prompt,
-                )
-            )
+        llm, planner = _build_clients(args, control_mode)
+        understanding = _build_understanding(args, llm)
         runtime = RuaRuntime(
             sim,
             llm,
+            planner=planner,
+            understanding=understanding,
             history=history,
             cfg=RuaRuntimeConfig(
                 scene=args.scene,
                 control_mode=control_mode,
+                planner_interval_s=args.planner_interval,
+                understanding_mode=args.understanding_mode,
+                understanding_timeout_s=args.understanding_timeout,
+                understanding_control_wait_s=args.understanding_control_wait,
                 max_steps_per_goal=60 if is_delta else 16,
                 delta_speed_scale=0.78 if args.scene == "conveyor" else 0.55,
                 delta_min_period_s=0.12 if args.scene == "conveyor" else 0.25,
@@ -231,10 +404,11 @@ def main() -> None:
         def _print_event(ev):
             d = ev.to_dict()
             k = d["kind"]
-            if k in (
+            if k.startswith(("planner.", "understanding.")) or k in (
                 "goal.started",
                 "goal.preempted",
                 "action.emit",
+                "action.invalid",
                 "action.result",
                 "reflect.done",
                 "goal.finished",
@@ -266,7 +440,10 @@ def main() -> None:
         )
         print(
             f"[DuplexRUA] READY {url} | {scene_info} | provider={args.provider} | model={llm.model} | "
-            f"control={control_mode} | mode=rgb+pose | session={history.session_id}",
+            f"planner={planner.model if planner else 'off'} | "
+            f"understanding={understanding.model if understanding else 'off'} | "
+            f"observation={args.understanding_mode if understanding else 'off'} | "
+            f"control={control_mode} | mode=rgb+pose | spatial={args.spatial_mode} | session={history.session_id}",
             flush=True,
         )
 
@@ -282,6 +459,9 @@ def main() -> None:
                     trigger=args.switch_trigger,
                     delay_s=args.switch_delay_s,
                 )
+            # The snapshot covers the last goal. Usage spans the whole demo.
+            snapshot = runtime.status()
+            report.update(understanding=snapshot["understanding"], usage=snapshot["usage"])
             # Let the recording show the final pose and outcome.
             await asyncio.sleep(1.2)
             return report
@@ -301,10 +481,7 @@ def main() -> None:
                 demo.cancel()
             server.stop()
             try:
-                asyncio.run_coroutine_threadsafe(runtime.stop_current("shutdown"), async_loop).result(
-                    timeout=5.0
-                )
-                asyncio.run_coroutine_threadsafe(llm.aclose(), async_loop).result(timeout=5.0)
+                asyncio.run_coroutine_threadsafe(runtime.aclose(), async_loop).result(timeout=10.0)
             except Exception:
                 pass
             async_loop.call_soon_threadsafe(async_loop.stop)
