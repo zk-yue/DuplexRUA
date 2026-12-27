@@ -81,7 +81,7 @@ nav a[aria-current]::after { content: ""; position: absolute; bottom: -1px; left
 .language button:hover { color: #b9430f; }
 .language [aria-pressed=true] { color: var(--ink); background: white; box-shadow: 0 1px 4px #1826411f; }
 .repo { border-radius: 9px; border: 1px solid var(--line); padding: 7px 13px; font-size: 14px; font-weight: 600; justify-self: end; }
-.repo svg:last-child, footer a svg:last-child, .reference a svg:last-child { width: 15px; height: 15px; stroke-width: 1.9; }
+footer a:not(.logo) svg { width: 15px; height: 15px; transform: rotate(-45deg); }
 /* The diagram and copy share a single white drafting surface. */
 .hero { display: grid; grid-template-columns: 38% 62%; align-items: center; position: relative; padding: 6px 0 4px; }
 .intro { padding: 40px 0 44px; position: relative; z-index: 1; }
@@ -304,7 +304,7 @@ footer .logo svg { height: 27px; width: 27px; }
 @media (max-width: 830px) {
   .bar { display: flex; justify-content: space-between; }
   .repo { padding: 8px; border: none; }
-  .repo span, .repo svg:last-child { display: none; }
+  .repo span { display: none; }
   h1:lang(en) { font-size: 5.2vw; }
   .logo { font-size: 21px; }
   nav { gap: 24px; }
@@ -500,7 +500,6 @@ footer .logo svg { height: 27px; width: 27px; }
 .measurement strong::before { content: ""; width: 14px; height: 14px; border-radius: 4px; background: var(--cube); }
 .measurement span { color: #b9c6d8; display: block; font-size: 13px; }
 .measurement code, .pixel-example code, .launch code { font: 15px/1.7 var(--mono); }
-.view-note .compareLink svg { transform: none; }
 .view-note { color: var(--muted); font-size: 14px; line-height: 1.75; margin-top: 12px; }
 .pixel-example {
   display: grid;
@@ -562,7 +561,7 @@ footer .logo svg { height: 27px; width: 27px; }
   #viewMode button { padding-inline: 10px; }
 }
 @media (max-width: 950px) {
-  .repo span, .repo svg:last-child { display: none; }
+  .repo span { display: none; }
   #inference .lesson-head { display: block; }
   #viewMode { margin-bottom: 15px; }
 }
