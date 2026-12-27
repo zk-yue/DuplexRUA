@@ -4,7 +4,7 @@
 
 ## Choose a test environment
 
-The fastest check is `./run.sh demo`. It needs Python 3.10+ and exercises an in-flight goal change with a scripted model and arm. Use a separate Python 3.10 environment for the offline suite.
+The fastest check is `./run.sh demo`. It needs Python 3.10+ and exercises an in-flight goal change with a scripted model and arm. Run `./run.sh demo --compare` to compare queued primitives with mid-motion delta updates. Use a separate Python 3.10 environment for the offline suite.
 
 ```bash
 python3.10 -m venv .venv
@@ -24,14 +24,19 @@ The offline suite uses mock model transports and loopback HTTP servers. Tests fo
 | --- | --- |
 | Goal lifecycle, streaming and cancellation | [runtime.py](duplex_rua/runtime.py), [interfaces.py](duplex_rua/interfaces.py), [parser.py](duplex_rua/parser.py) |
 | Action limits, commands and visual verification | [commands.py](duplex_rua/commands.py), [prompts.py](duplex_rua/prompts.py), [reflection.py](duplex_rua/reflection.py) |
+| Delta motion, pixel targets and progress checks | [delta.py](duplex_rua/delta.py), [test_delta_servo.py](tests/test_delta_servo.py) |
+| Parallel planning and System 0 | [planning.py](duplex_rua/planning.py), [understanding.py](duplex_rua/understanding.py), [launcher](isaac/run_rua.py) |
 | Model adapters | [deepseek_client.py](duplex_rua/deepseek_client.py), [codex_client.py](duplex_rua/codex_client.py) |
 | HTTP, SSE and event logs | [server.py](duplex_rua/server.py), [web_ui.py](duplex_rua/web_ui.py), [history.py](duplex_rua/history.py) |
 | UR5 adapter and camera calibration | [realtime_sim.py](isaac/rua/realtime_sim.py), [camera_calib.py](isaac/rua/camera_calib.py) |
+| Depth, point clouds and frame exports | [spatial.py](isaac/rua/spatial.py), [spatial_frame.py](isaac/rua/spatial_frame.py), [frame interfaces](duplex_rua/types.py) |
 | Experiment scoring | [goals.py](isaac/rua/goals.py), [stacking](isaac/tasks/rgb_stack_spec.py), [conveyor](isaac/tasks/conveyor_pick_spec.py) |
 | Robot geometry and drives | [geometry.py](isaac/workcell/geometry.py), [scene.py](isaac/workcell/scene.py), [assembly](assets/ur5_robotiq_2f_85.usda) |
 | Bench, mounting and visual checks | [bench.py](blender/bench.py), [t_stand.py](isaac/workcell/t_stand.py), [check_layout.py](isaac/check_layout.py) |
 
 Keep simulator imports out of `duplex_rua`. When changing the action protocol, test partial lines, invalid arguments, failed motion and interruptions before and after a grasp. Preserve the pairing of image and pose timestamps. Keep simulator evaluation data separate from model inputs.
+
+When changing the planner or System 0, check that a late response cannot affect a replacement goal. For spatial changes, check that the RGB images, depth, pose and exported point cloud share the same frame. The [interactive guide](docs/index.html) includes illustrative timing and earlier simulation recordings. Keep those examples distinct from results measured with new prompts or settings.
 
 ## Build the optional static scene
 

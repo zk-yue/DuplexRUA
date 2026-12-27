@@ -11,7 +11,7 @@
   const translations = [];
   for (const [key, attribute] of [
     ['data-zh', null], ['data-zh-aria', 'aria-label'],
-    ['data-zh-title', 'title'], ['data-zh-content', 'content']
+    ['data-zh-alt', 'alt'], ['data-zh-title', 'title'], ['data-zh-content', 'content']
   ]) {
     for (const element of document.querySelectorAll('[' + key + ']')) {
       const en = attribute ? element.getAttribute(attribute) : element.textContent;
@@ -337,7 +337,7 @@
       ? [[1.25,3.5,text('Reach', '接近')], [3.5,5.76,text('Turn', '转向')], [5.76,8.03,text('Grasp', '夹取')], [8.03,10.87,text('Place', '放下')]]
       : [[1.25,3.5,text('Reach', '接近')], [3.5,6.6,text('Lift', '抓起')], [6.6,10.87,text('Place', '放到绿块上')]];
     const labels = ([from, to, label]) => [from, to, label, text(label, label.slice(0, 2))];
-    makeLane($('#inference'), control === 'delta' ? deltaPlan(alt) : [...plan.map(labels), verification]);
+    makeLane($('#inferenceLane'), control === 'delta' ? deltaPlan(alt) : [...plan.map(labels), verification]);
     makeLane($('#motion'), motion.map(labels));
   }
 
@@ -357,7 +357,7 @@
       compactLanes(alt);
     } else {
       const plan = alt ? bluePlan : [...redPlan, verification];
-      makeLane($('#inference'), control === 'delta' ? deltaPlan(alt) : plan);
+      makeLane($('#inferenceLane'), control === 'delta' ? deltaPlan(alt) : plan);
       makeLane($('#motion'), alt ? blueMotion : redMotion);
     }
     $('#branchMark').hidden = !alt;
@@ -502,7 +502,7 @@
           [text('Complete the line', '补齐一行'), 'move 0.46 -0.12 0.25'],
           [text('Send action', '下发动作'), 'action.emit']
         ],
-        source: 'duplex_rua/parser.py', line: 232, time: 1.25
+        source: 'duplex_rua/parser.py', line: 239, time: 1.25
       },
       {
         q: text(
@@ -518,7 +518,7 @@
           [text('Queue command', '队列暂存'), 'asyncio.Queue'],
           [text('Place after grasp', '抓取完成后放置'), 'action.result']
         ],
-        source: 'duplex_rua/runtime.py', line: 1045, time: 2.2
+        source: 'duplex_rua/runtime.py', line: 1597, time: 2.2
       },
       {
         q: text(
@@ -534,23 +534,23 @@
           [text('Start new task', '创建新任务'), 'epoch 1 → 2'],
           [text('Move from here', '从当前位置出发'), 'action.emit']
         ],
-        source: 'duplex_rua/runtime.py', line: 355, time: 3.5, switched: true
+        source: 'duplex_rua/runtime.py', line: 453, time: 3.5, switched: true
       },
       {
         q: text(
-          'How does the agent know the stack is stable?',
-          '机械臂松手，就算成功了吗？'
+          'Does the arm have to wait for the planner?',
+          '机械臂要等慢层想完才能动吗？'
         ),
         a: text(
-          'Fast reasoning generates the actions. By default, once the model says “done,” a slower reflection step checks fresh images of the stack. If the blue cube has slipped, reflection can suggest a recovery plan and hand it back to the fast mode for execution.',
-          '快速模式先产生动作。模型说「完成」后，默认还要用新画面做一次反思，检查方块是否真的叠稳。若蓝块滑落，反思可以给出下一步计划，再交给快速模式执行。两种推理按需切换。'
+          'The fast controller acts on fresh views while a separate session checks the scene. In Isaac Lab, this planner runs by default. It can flag a slipping cube without delaying the next move. After “done,” a separate visual check decides whether the task needs another attempt.',
+          '快层根据最新画面下达动作，慢层在独立会话中分析场景。Isaac 启动器默认开启慢层，它可以提醒快层方块正在滑落。快层无需等建议返回。模型说「完成」后，还会单独用新画面复核，决定是否重试。'
         ),
         nodes: [
-          [text('Choose action', '快速决策'), 'FAST_ACTION'],
-          [text('Check result', '检查结果'), 'LOW_THINK_REFLECT'],
-          [text('Finish or retry', '完成或继续'), 'task_completed']
+          [text('Share advice', '慢层提供建议'), 'planner.updated'],
+          [text('Choose action', '快层决定动作'), 'FAST_ACTION'],
+          [text('Verify after done', '完成后单独复核'), 'LOW_THINK_REFLECT']
         ],
-        source: 'duplex_rua/runtime.py', line: 1151, time: 11.2, switched: true
+        source: 'duplex_rua/runtime.py', line: 1164, time: 11.2, switched: true
       },
       {
         q: text(
@@ -566,7 +566,7 @@
           [text('Match pose', '配对同期位姿'), 'RuaFrameBundle'],
           [text('Plan next step', '更新下一步'), 'FAST_ACTION']
         ],
-        source: 'isaac/rua/realtime_sim.py', line: 794, time: 4.4, switched: true
+        source: 'isaac/rua/realtime_sim.py', line: 875, time: 4.4, switched: true
       }
     ];
     const deltaLessons = [
@@ -576,7 +576,7 @@
           '一轮只决定一步，机械臂为什么还能连续运动？'
         ),
         a: text(
-          'Delta mode waits for the full response and selects one action per turn. While the arm moves toward its target, the model can already use a new frame to plan the next correction. This command moves the arm 6 cm along the Y axis.',
+          'Delta mode waits for the full response and selects one action per turn. While the arm moves toward its target, the model can already use a new frame to plan the next correction. This command requests 6 cm of travel along the Y axis.',
           '增量模式等这一轮文本收完，再选一条动作。控制器向目标移动时，模型已经可以读取下一帧，判断还要往哪个方向调整。下例是一条沿 Y 轴移动 6 厘米的指令。'
         ),
         nodes: [
@@ -584,7 +584,7 @@
           [text('Choose one move', '本轮指令'), 'move_delta 0 0.06 0 0 0 0'],
           [text('Update target', '更新目标'), 'action.emit']
         ],
-        source: 'duplex_rua/runtime.py', line: 1378, time: 1.25
+        source: 'duplex_rua/runtime.py', line: 1912, time: 1.25
       },
       {
         q: text(
@@ -592,15 +592,15 @@
           '新的位移量该从哪里算？'
         ),
         a: text(
-          'Use the pose at image capture. If Y was 4 cm and the model requests +10 cm, the target is 14 cm. Even if the arm reaches 6 cm during inference, the target stays at 14 cm. If the arm has already passed the target, the controller holds its current position on that axis.',
-          '从拍照时的位姿算。比如拍照时 Y 是 4 厘米，模型给出 +10 厘米，目标就是 14 厘米。推理期间即使已经走到 6 厘米，目标仍然是 14 厘米。如果已经沿这个方向超过目标，控制器会保持该轴当前位置。'
+          'Use the pose at image capture. If Y was 4 cm and the model requests +10 cm, the target is 14 cm before any step limits. Even if the arm reaches 6 cm during inference, the target stays at 14 cm. If the arm has already passed the target, the controller holds its current position on that axis.',
+          '从拍照时的位姿算。比如拍照时 Y 是 4 厘米，模型给出 +10 厘米，未触发限幅时，目标就是 14 厘米。推理期间即使已经走到 6 厘米，目标仍然是 14 厘米。如果已经沿这个方向超过目标，控制器会保持该轴当前位置。'
         ),
         nodes: [
           [text('At capture', '拍照时'), 'Y = 4 cm'],
           [text('Model output', '推理结果'), 'ΔY = +10 cm'],
           [text('Target', '目标'), 'Y = 14 cm']
         ],
-        source: 'duplex_rua/runtime.py', line: 1424, time: 2.35
+        source: 'duplex_rua/delta.py', line: 186, time: 2.35
       },
       ...primitiveLessons.slice(2)
     ];

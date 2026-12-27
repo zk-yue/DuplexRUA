@@ -6,6 +6,7 @@
 *.usda text eol=lf
 *.blend binary
 *.png binary
+*.jpg binary
 *.usd binary
 *.usdc binary
 *.usdz binary

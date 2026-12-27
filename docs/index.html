@@ -4,10 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title data-zh="DuplexRUA · 机器人如何边想边动？">DuplexRUA · How robots think in motion</title>
-  <meta name="description" content="Explore real-time full-duplex inference for robot-use agents. Compare primitive and delta control, switch goals mid-motion and replay Isaac Lab runs from two cameras." data-zh-content="切换 primitive 动作原语与 delta 六自由度增量控制，观察模型推理与机械臂运动如何并行，再用 Isaac Lab 双路录像逐轮核对指令。">
+  <meta name="description" content="Explore real-time full-duplex inference for robot-use agents. Switch goals mid-motion, inspect RGB and depth views, try parallel planning options and replay Isaac Lab runs." data-zh-content="切换原语与增量控制，观察快慢并行规划、深度图和点云高度图，再用 Isaac Lab 双路录像核对指令。">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cpath fill='%23f45a20' d='M8 6h7L8 34H1zm12 0h7l-7 28h-7zm12 0h7l-7 28h-7z'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="explainer.css">
-  <script defer src="explainer.js"></script>
+  <link rel="stylesheet" href="explainer.css?v=2">
+  <script defer src="explainer.js?v=2"></script>
+  <script defer src="inference.js"></script>
   <script defer src="replay.js"></script>
 </head>
 <body>
@@ -36,6 +37,7 @@
       <nav aria-label="Guide sections" data-zh-aria="讲解章节">
         <a href="#demo" aria-current="location" data-zh="交互演示">Demo</a>
         <a href="#principles" data-zh="核心机制">How it works</a>
+        <a href="#inference" data-zh="视觉与推理">Inference</a>
         <a href="#experiments" data-zh="仿真实验">Experiments</a>
       </nav>
       <div class="tools">
@@ -113,7 +115,7 @@
           </div>
           <div class="scrub" id="scrub">
             <div id="ruler" aria-hidden="true"></div>
-            <div class="lane infer" id="inference"></div>
+            <div class="lane infer" id="inferenceLane"></div>
             <div class="lane act" id="motion"></div>
             <div class="lane observe"><span class="frames" data-zh="持续采集图像与位姿">Live images and poses</span></div>
             <div id="branchMark" hidden></div>
@@ -165,6 +167,68 @@
       </div>
     </section>
 
+    <section class="chapter wrap" id="inference" aria-labelledby="visionTitle">
+      <div class="eyebrow" data-zh="视觉与推理">Vision &amp; planning</div>
+      <div class="lesson-head">
+        <h2 id="visionTitle" data-zh="从画面中的一点，到夹爪的下一步">From a pixel to the next move</h2>
+        <div class="selector" id="viewMode" role="group" aria-label="Compare camera views" data-zh-aria="对比观测画面">
+          <button type="button" data-view="rgb" aria-pressed="false" data-zh="腕部 RGB">Wrist RGB</button>
+          <button type="button" data-view="depth" aria-pressed="true" data-zh="深度图">Depth</button>
+          <button type="button" data-view="cloud" aria-pressed="false" data-zh="点云高度图">Point cloud</button>
+        </div>
+      </div>
+      <p class="lead" data-zh="在桌前画面中点选一个方块，再切换视图。两种控制模式默认都看桌前和腕部 RGB。深度图或点云高度图可作为第三张图加入观测。">Select a cube in the front view, then switch views. Both control modes use front and wrist RGB by default. A depth image or a top-down height map can provide a third view.</p>
+      <div class="views">
+        <figure>
+          <figcaption><span data-zh="桌前 RGB">Front RGB</span><span>640 × 480</span></figcaption>
+          <div class="sensor" id="targets" role="group" aria-label="Choose a cube" data-zh-aria="选择方块">
+            <img src="media/view-front.jpg" width="640" height="480" alt="Blue, green and red cubes on a table beneath an open gripper" data-zh-alt="张开的夹爪下方，桌上摆有蓝、绿、红三个方块">
+            <button type="button" class="pin" aria-label="Blue cube" data-zh-aria="蓝块" aria-pressed="true"></button>
+            <button type="button" class="pin" aria-label="Green cube" data-zh-aria="绿块" aria-pressed="false"></button>
+            <button type="button" class="pin" aria-label="Red cube" data-zh-aria="红块" aria-pressed="false"></button>
+          </div>
+        </figure>
+        <figure>
+          <figcaption><span id="viewName"></span><span id="viewScale"></span></figcaption>
+          <div class="sensor">
+            <img id="sensorImage" src="media/view-depth.jpg" width="640" height="480" alt="">
+            <span class="pin" id="correspondence" aria-hidden="true"></span>
+          </div>
+        </figure>
+        <div class="measurement" aria-live="polite" aria-atomic="true">
+          <strong id="cubeName"></strong>
+          <div><span data-zh="桌前像素">Front pixel</span><code id="samplePixel"></code></div>
+          <div><span data-zh="光轴深度">Optical depth</span><code id="sampleDepth"></code></div>
+          <div><span data-zh="世界坐标 XYZ">World XYZ</span><code id="sampleWorld"></code></div>
+        </div>
+      </div>
+      <p id="viewNote" class="view-note" aria-live="polite"></p>
+      <div class="pixel-example">
+        <div><strong data-zh="增量指令示例">Example delta command</strong><code id="pixelCommand" aria-live="polite"></code></div>
+        <p data-zh="模型在桌前 RGB 上选点，估计方块顶面高 0.045 米。夹爪张开时，center 会让夹爪中心朝该点走一步。控制器先扣除推理期间的位移，再限制步长。相机标定后，只用 RGB 也能下达这条指令。">The model picks a front RGB pixel and estimates a top surface height of 0.045 m. With the gripper open, center moves its midpoint one step toward that point. The controller subtracts travel during inference before limiting the step. Calibrated RGB alone is enough for this command.</p>
+      </div>
+
+      <h3 id="planningTitle" data-zh="运动中，谁来判断下一步？">Who decides while the arm moves?</h3>
+      <p class="lead" data-zh="快层根据最新观测下达动作。试着切换下面两个独立选项，看看 Isaac Lab 启动命令如何变化。两项都关闭时，模型发出 done 后仍会用新图像复核结果。">The fast controller chooses actions from fresh observations. Toggle the two independent options to build an Isaac Lab launch command. Even with both off, the agent still checks fresh images after done.</p>
+      <div class="planning" role="group" aria-labelledby="planningTitle">
+        <label>
+          <input type="checkbox" id="understanding" role="switch">
+          <strong data-zh="开局理解 · System 0">Task understanding · System 0</strong>
+          <span data-zh="每个新目标只分析一次。普通工作台使用短片段，支持复位的移动传送带默认先观察一遍，再还原场景。模型区分目标和放置点各自的运动。">Once per goal, a separate session compares the motion of the target and its destination. It studies a short clip or watches a full pass on a moving, resettable conveyor before the scene rewinds.</span>
+        </label>
+        <label>
+          <input type="checkbox" id="parallel" role="switch" checked>
+          <strong data-zh="快慢并行规划">Parallel visual planning</strong>
+          <span data-zh="慢层默认每隔至少 3 秒发起一次请求。快层无需等待，只取仍然有效的建议。慢层可请求停止运动，停止后需要新指令才能继续。">The planner starts requests at least 3 seconds apart by default. The fast controller reads fresh advice without waiting. The planner can request a stop. A new instruction is then required to resume.</span>
+        </label>
+      </div>
+      <div class="launch">
+        <code id="launchCommand" aria-live="polite"></code>
+        <button type="button" id="copyLaunch" data-zh="复制命令">Copy command</button>
+      </div>
+      <p class="view-note"><span id="providerNote"></span> <a class="compareLink" href="https://github.com/zk-yue/DuplexRUA/blob/main/docs/isaac.md" target="_blank" rel="noopener"><span data-zh="配置说明（需仓库权限）">Setup guide (access required)</span> <svg aria-hidden="true"><use href="#lock"/></svg></a></p>
+    </section>
+
     <section class="chapter wrap" id="experiments" aria-labelledby="watch">
       <div class="eyebrow" data-zh="仿真实验">Experiments</div>
       <div class="lesson-head">
@@ -172,6 +236,7 @@
         <a class="compareLink" href="previews/modes.webp" target="_blank" rel="noopener"><span data-zh="并排观看堆叠动图 · 2×">Compare stacking runs at 2×</span> <svg aria-hidden="true"><use href="#next"/></svg></a>
       </div>
       <p class="lead"><span data-zh="两次堆叠实验都在夹爪闭合前改抓蓝块。换目标后，原语模式用了 2 轮快速决策，增量模式用了 29 轮。两次都包含最后的 ">Both stacking runs switch to blue before the gripper closes. After the switch, the agent takes 2 turns in primitive mode and 29 in delta mode. Both counts include the final </span><code>done</code><span data-zh="，另各有一次视觉复核。两次切换时刻不同，轮次仅供理解动作粒度。"> command. Each run adds one visual check. The switch happens at different times, so the counts illustrate how much each decision covers.</span></p>
+      <p class="archive-note" data-zh="这些录像使用了早期的任务专用提示词，展示当时的决策过程。新版堆叠和传送带共用提示词，成功率需要重新测量。">These recordings used earlier, task-specific prompts. The current release shares prompts across stacking and conveyor tasks. Its success rate still needs to be measured.</p>
       <div class="selector" id="recordingTabs" role="group" aria-label="Choose a simulation recording" data-zh-aria="选择仿真录像">
         <button type="button" data-clip="primitive" aria-pressed="true"><span data-zh="堆叠">Stacking</span> <code>primitive</code></button>
         <button type="button" data-clip="delta" aria-pressed="false"><span data-zh="堆叠">Stacking</span> <code>delta</code></button>

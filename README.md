@@ -6,7 +6,7 @@
 
 DuplexRUA is a **Skydive-inspired** Python framework for changing a robot's goal while it is moving. The arm moves while the model plans the next action. A new observation can change the next motion, and a new instruction can interrupt the current goal.
 
-[Primitive walkthrough](https://zk-yue.github.io/DuplexRUA/#demo) · [Delta walkthrough](https://zk-yue.github.io/DuplexRUA/?mode=delta#demo) · [Simulation replays](https://zk-yue.github.io/DuplexRUA/#experiments) · [Offline guide (English / 中文)](docs/index.html)
+[Primitive walkthrough](https://zk-yue.github.io/DuplexRUA/#demo) · [Delta walkthrough](https://zk-yue.github.io/DuplexRUA/?mode=delta#demo) · [Inference and vision guide](https://zk-yue.github.io/DuplexRUA/#inference) · [Simulation replays](https://zk-yue.github.io/DuplexRUA/#experiments) · [Offline guide (English / 中文)](docs/index.html)
 
 ## One task, two control modes
 
@@ -14,7 +14,7 @@ DuplexRUA is a **Skydive-inspired** Python framework for changing a robot's goal
 
 ![Primitive queues a pick and a placement on the left. Delta repeatedly updates the motion target on the right.](docs/previews/modes.webp)
 
-These independent recordings are aligned by elapsed simulation time and play at 2× speed. The counter tracks fast action turns for the current goal and resets at the switch. The left view holds its final frame. Switch times and inference latency differed between runs, so these counts describe only this example.
+These earlier runs used task-specific prompts. The recordings are aligned by elapsed simulation time and play at 2× speed. The counter tracks fast action turns for the current goal and resets at the switch. The left view holds its final frame. Switch times and inference latency differed between runs, so these counts describe only this example.
 
 | | `primitive` · High-level actions | `delta` · Six-axis increments |
 | --- | --- | --- |
@@ -22,6 +22,14 @@ These independent recordings are aligned by elapsed simulation time and play at 
 | What overlaps | The model can stream 1–4 commands per turn. Each complete line enters an ordered queue while generation continues. | Each turn selects one action. A new motion target can replace a move still in flight. |
 | What waits | Placement waits for the pick to succeed. Motion failure discards the rest of the batch before the next observation. | `grip` and `done` wait for the latest move to reach its target. A missed target calls for a correction first. |
 | When to choose it | A reliable skill already handles the motion and the agent needs to sequence skills. | The agent needs to refine alignment, track a moving object or adjust orientation directly. |
+
+In `delta` mode the model can compare the target with the projected tool centre at several heights. With a calibrated camera, `image_delta U V H center` takes one step toward the point the model selects using a front pixel and estimated height. Replacing `center` with a number sets the vertical increment independently. The controller subtracts travel during inference before limiting the step and reduces lateral corrections on reversal. The model controls the gripper separately.
+
+In `delta` mode the fast loop reads each planner update at most once and skips advice that no longer matches the observed pose. The Isaac launcher bounds DeepSeek history separately for both loops in this mode. See [delta control](docs/runtime.md#delta-control).
+
+### Optional spatial observations
+
+Both control modes keep the front and wrist RGB views. Add `--spatial-mode depth` for a front-aligned optical depth image or `--spatial-mode cloud` for a top-down height map of the reconstructed world point cloud. The default is `rgb`. With either spatial mode, click the front image in the local dashboard to read depth and world XYZ or export a registered 16-bit PNG and colored PLY. [Try it in Isaac Lab](docs/isaac.md#front-camera-depth-and-point-clouds) · [Calibration and API](docs/runtime.md#spatial-observations)
 
 ### Read the commands after the switch
 
@@ -40,7 +48,7 @@ move_delta 0 +0.060 0 0 0 0
 move_delta 0 0 -0.060 0 0 0
 ```
 
-This delta run took 29 turns after the switch, comprising 26 moves, two gripper commands and one `done`. Both modes support preemption and both runs included a separate visual check after `done`. Control mode determines action granularity. Fast action generation and slower verification are reasoning stages shared by both modes.
+This delta run took 29 turns after the switch, comprising 26 moves, two gripper commands and one `done`. Both modes support preemption and both runs included a separate visual check after `done`. Control mode determines action granularity. Both modes now also support parallel visual planning.
 
 ## Compare queuing and retargeting on CPU
 
@@ -65,10 +73,28 @@ Run `./run.sh demo` alone to see a user goal change interrupt the model stream a
 | **Streaming Inference** | In primitive mode the parser dispatches each complete action line while the model continues generating the rest of the response. |
 | **Asynchronous Execution** | The control loop keeps stepping during inference. In delta mode each new target can update a motion already in progress. |
 | **Real-Time Preemption** | A new goal interrupts the model turn and replaces pending actions. The UR5 controller holds the measured pose on the next control tick and preserves the gripper command. |
-| **Dual-Mode Reasoning** | `FAST_ACTION` streams commands. `LOW_THINK_REFLECT` checks fresh observations and returns a structured completion decision or a revised plan. |
+| **Dual-Mode Reasoning** | The fast controller streams commands. An independent visual planner checks spatial relationships, estimates motion and diagnoses errors while the arm moves. |
 | **Continuous Visual Feedback** | The reference adapter captures front and wrist RGB images with robot state from the same tick. The agent samples these observations as it runs. |
 
-The [runtime](duplex_rua/runtime.py) owns the goal, the command stream and the event history. The [model and motion interfaces](duplex_rua/interfaces.py) let you replace either side. The included prompts, motion limits and pixel reference planes are calibrated for the UR5 examples.
+The [runtime](duplex_rua/runtime.py) owns the goal, the command stream and the event history. The [model and motion interfaces](duplex_rua/interfaces.py) let you replace either side. The UR5 examples share [one robot prompt](duplex_rua/prompts.py) across scenes. The control mode selects the action syntax. The model infers the task and motion from the user goal, camera views, robot state and action history. The controller retains calibrated motion limits and primitive defaults.
+
+### How the two loops work together
+
+The Isaac launcher starts both loops by default. While the arm approaches a target, the planner can estimate its direction of travel across observations. Each fast turn reads the latest valid advice without waiting and checks it against current images. A planner warning of imminent harm can interrupt motion and inference, preserving the gripper command until a new instruction arrives. Model latency still applies. Physical robots need independent safety controls.
+
+The planner sends at most one request at a time, with at least 3 seconds between starts by default. These extra image requests increase usage. Set `--planner-interval 5` to reduce the frequency or `--no-parallel-planning` to disable the planner. The separate visual check after `done` still runs. The dashboard and [event log](docs/runtime.md#parallel-visual-planning) show when advice arrived, which fast turns read it and why a stop occurred.
+
+### Optional task understanding before motion
+
+Add `--task-understanding` to let **System 0** review each new goal and timestamped views with one shared prompt. The observer compares the target against fixed landmarks and distinguishes its motion from the background and destination. For example, after picking up a moving part, the arm can place it on a stationary base without carrying over the pickup prediction.
+
+- **Stationary target** — Use its current geometry. Check orientation, clearance and support.
+- **Steady motion** — Estimate displacement from the latest image to expected contact using observed velocity.
+- **Changing or uncertain motion** — Keep clearance and check fresh views. Reassess after contact, occlusion or a change of target.
+
+The default `auto` selects how to collect images for each goal. A tabletop task uses a brief clip. The repeatable conveyor simulation at nonzero speed runs a complete observation pass, pauses for analysis and restores the opening layout before execution. Both paths make one analysis request. Each controller reads the summary once and checks it against live views.
+
+By default a separate Codex session (`gpt-6.3-astra`, high reasoning effort) analyzes the views without a thinking deadline. If both controllers use DeepSeek, enabling System 0 with these defaults sends images and goals to both providers. Switching goals cancels the observation. See [setup and examples](docs/isaac.md#test-initial-task-understanding) and [timing and safeguards](docs/runtime.md#initial-task-understanding).
 
 ## Use the Python package
 
@@ -76,22 +102,21 @@ The [runtime](duplex_rua/runtime.py) owns the goal, the command stream and the e
 python -m pip install .
 ```
 
-The wheel contains the inference framework and HTTP dashboard. Use the source checkout for the examples, tests and simulation assets. Inside an async application with a motion adapter and a model client, you can switch goals mid-motion.
+The wheel contains the inference framework and HTTP dashboard. Use the source checkout for the examples, tests and simulation assets. In Python, `RuaRuntime(arm, model)` runs action generation and visual verification. Pass independent `RuaPlanner` and `RuaUnderstanding` sessions to enable parallel planning and System 0 respectively. Either feature can run on its own.
 
 ```python
 from duplex_rua import RuaRuntime
 
 
-async def redirect(arm, model, halfway):
-    runtime = RuaRuntime(arm, model)
+async def redirect(arm, model, halfway, planner=None, understanding=None):
+    runtime = RuaRuntime(arm, model, planner=planner, understanding=understanding)
     await runtime.start()
     try:
         await runtime.switch_command("Hover over red")
         await halfway.wait()  # An event from your arm or application
         return await runtime.switch_command("Hover over blue", wait=True)
     finally:
-        await runtime.stop_current()
-        await model.aclose()
+        await runtime.aclose()
 ```
 
 See [Runtime & API](docs/runtime.md) for the stream format, adapter contracts, HTTP commands and timing definitions.
@@ -119,7 +144,7 @@ After [setting up Isaac Lab and a vision-capable model](docs/isaac.md), choose o
 
 Omit `--auto-demo` and open [the local dashboard](http://127.0.0.1:8770) to send goals, interrupt motion and follow both cameras. For a scripted physics baseline without a model provider, use `./run.sh stack --headless --no-randomize --order red,green,blue --demo`.
 
-The animations are excerpts from recorded simulation runs. Simulator object poses support scoring and experiment triggers. The RUA model receives camera images and robot state. The separate manual control API on port 8765 also exposes object poses.
+The animations show earlier runs with task-specific prompts. Measure success with fresh trials of the current shared prompt and the options you select. Simulator object poses support scoring and experiment triggers. The RUA model receives camera images and robot state. The separate manual control API on port 8765 also exposes object poses.
 
 ## Scope and licensing
 
